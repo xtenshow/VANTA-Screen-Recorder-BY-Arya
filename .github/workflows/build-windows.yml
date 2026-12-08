@@ -1,0 +1,44 @@
+name: Build VANTA for SA-MP (Win32)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/asi/**"
+      - "src/moonloader/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win32:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure Win32 Release
+        run: cmake -S src/asi -B build/win32 -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build native ASI
+        run: cmake --build build/win32 --config Release --parallel
+
+      - name: Package in-game files
+        shell: pwsh
+        run: |
+          $asi = Get-ChildItem -Path "build/win32" -Filter "SA-MP-Recorder.asi" -Recurse -File | Select-Object -First 1
+          if (-not $asi) { throw "SA-MP-Recorder.asi was not produced by the build." }
+          New-Item -ItemType Directory -Force -Path "dist/VANTA/moonloader" | Out-Null
+          Copy-Item $asi.FullName "dist/VANTA/SA-MP-Recorder.asi"
+          Copy-Item "src/moonloader/SA-MP-Recorder.lua" "dist/VANTA/moonloader/SA-MP-Recorder.lua"
+          Compress-Archive -Path "dist/VANTA/*" -DestinationPath "VANTA-SA-MP-Game-Files.zip" -Force
+
+      - name: Upload game-ready files
+        uses: actions/upload-artifact@v4
+        with:
+          name: VANTA-SA-MP-Game-Files
+          path: VANTA-SA-MP-Game-Files.zip
+          if-no-files-found: error
+          retention-days: 30
