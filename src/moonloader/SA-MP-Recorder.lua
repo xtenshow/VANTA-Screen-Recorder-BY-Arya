@@ -997,7 +997,8 @@ local function applyTheme()
 
     local c = style.Colors
     c[imgui.Col.Text] = vec4(PAL.text)
-    c[imgui.Col.TextDisabled] = vec4(PAL.dim)    c[imgui.Col.WindowBg] = imgui.ImVec4(0.050, 0.045, 0.054, 0.985)
+    c[imgui.Col.TextDisabled] = vec4(PAL.dim)
+    c[imgui.Col.WindowBg] = imgui.ImVec4(0.050, 0.045, 0.054, 0.985)
     c[imgui.Col.ChildBg] = imgui.ImVec4(0.0, 0.0, 0.0, 0.0)
     c[imgui.Col.PopupBg] = imgui.ImVec4(0.070, 0.052, 0.062, 0.99)
     c[imgui.Col.Border] = imgui.ImVec4(0.34, 0.105, 0.15, 0.78)
