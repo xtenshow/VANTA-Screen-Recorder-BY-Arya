@@ -14,6 +14,7 @@ void __cdecl Recorder_Stop(void);
 void __cdecl Recorder_Pause(int pause);
 int __cdecl Recorder_IsReady(void);
 int __cdecl Recorder_IsRecording(void);
+int __cdecl Recorder_IsFinalizing(void);
 int __cdecl Recorder_IsPaused(void);
 unsigned int __cdecl Recorder_GetDropped(void);
 unsigned int __cdecl Recorder_GetWritten(void);
@@ -1458,7 +1459,7 @@ local function drawStatus(ready)
     imgui.Dummy(v2(CW, H))
 end
 
-local function drawRecording(paused)
+local function drawRecording(paused, finalizing)
     local H = 118
     local p = imgui.GetCursorScreenPos()
     local dl = S.dl
@@ -1480,7 +1481,7 @@ local function drawRecording(paused)
 
     local pf = pushFont(fonts.bold)
     local lh = imgui.GetTextLineHeight()
-    textAt(x1 + 40, y1 + 24 - lh * 0.5, rc, 1, paused and 'PAUSED' or 'RECORDING')
+    textAt(x1 + 40, y1 + 24 - lh * 0.5, rc, 1, finalizing and 'SAVING MP4...' or (paused and 'PAUSED' or 'RECORDING'))
     popFont(pf)
 
     -- MP4 pill
@@ -1506,14 +1507,20 @@ local function drawRecording(paused)
     popFont(pn)
 
     imgui.Dummy(v2(CW, 2))
-    local half = (CW - 8) * 0.5
-    if UI.button('pause', paused and 'RESUME' or 'PAUSE', half, 40, false) then
-        recorder.Recorder_Pause(paused and 0 or 1)
-    end
-    imgui.SameLine(0, 8)
-    if UI.button('stop', 'SAVE & STOP', half, 40, true) then
-        recorder.Recorder_Stop()
-        chat('Stop requested. Finalizing your MP4...')
+    if not finalizing then
+        local half = (CW - 8) * 0.5
+        if UI.button('pause', paused and 'RESUME' or 'PAUSE', half, 40, false) then
+            recorder.Recorder_Pause(paused and 0 or 1)
+        end
+        imgui.SameLine(0, 8)
+        if UI.button('stop', 'SAVE & STOP', half, 40, true) then
+            recorder.Recorder_Stop()
+            chat('Stop requested. Finalizing your MP4...')
+        end
+    else
+        local pf = pushFont(fonts.small)
+        imgui.TextDisabled('Flushing audio/video queues and writing the MP4 index...')
+        popFont(pf)
     end
 end
 
@@ -1617,6 +1624,8 @@ imgui.OnFrame(
 
         local ready = recorder ~= nil and recorder.Recorder_IsReady() ~= 0
         local recording = recorder ~= nil and recorder.Recorder_IsRecording() ~= 0
+        local finalizing = recorder ~= nil and recorder.Recorder_IsFinalizing() ~= 0
+        local activeView = recording or finalizing
         local paused = recorder ~= nil and recorder.Recorder_IsPaused() ~= 0
 
         -- open / close animation (fade + overshooting slide)
@@ -1654,10 +1663,10 @@ imgui.OnFrame(
             UI.gap(6)
 
             -- soft cross-fade whenever the view switches between settings and recording
-            if recording ~= S.lastRec then S.lastRec = recording S.viewT = 0 end
+            if activeView ~= S.lastRec then S.lastRec = activeView S.viewT = 0 end
             S.viewT = min(1, S.viewT + S.dt / 0.30)
             setAlpha(fade * easeOutCubic(S.viewT))
-            if recording then drawRecording(paused) else drawSettings() end
+            if activeView then drawRecording(paused, finalizing) else drawSettings() end
             setAlpha(fade)
 
             UI.gap(6)
