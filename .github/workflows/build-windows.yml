@@ -33,32 +33,35 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $payloadPath = '.github/source-payloads/recorder.cpp.gz.b64'
-          if (-not (Test-Path $payloadPath)) { throw "Missing staged source payload: $payloadPath" }
+          $sourcePath = 'src/asi/recorder.cpp'
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          $prototype = 'static void CloseSyncEvents();'
+          $marker = 'static void FinalizeRecorderCpuSide() {'
 
-          $encoded = (Get-Content -Raw -Path $payloadPath).Trim()
-          $compressed = [Convert]::FromBase64String($encoded)
-          $inputStream = [System.IO.MemoryStream]::new($compressed)
-          $gzip = [System.IO.Compression.GzipStream]::new($inputStream, [System.IO.Compression.CompressionMode]::Decompress)
-          $outputStream = [System.IO.File]::Create('src/asi/recorder.cpp')
-          try { $gzip.CopyTo($outputStream) }
-          finally { $outputStream.Dispose(); $gzip.Dispose(); $inputStream.Dispose() }
-
-          $source = Get-Content -Raw 'src/asi/recorder.cpp'
-          foreach ($marker in @('g_acceptingFrames', 'g_finalizing', 'CloseCaptureOnGameThread', 'FinalizeRecorderCpuSide', 'Recorder_IsFinalizing', 'static void CloseSyncEvents();')) {
-            if (-not $source.Contains($marker)) { throw "Patched recorder.cpp is missing expected marker: $marker" }
+          if (-not $source.Contains($prototype)) {
+            if (-not $source.Contains($marker)) { throw "Could not locate finalizer definition in $sourcePath" }
+            $source = $source.Replace($marker, "$prototype`r`n`r`n$marker")
+            [System.IO.File]::WriteAllText($sourcePath, $source, [System.Text.UTF8Encoding]::new($false))
           }
 
-          Remove-Item -Force $payloadPath
+          $source = [System.IO.File]::ReadAllText($sourcePath)
+          foreach ($required in @('g_acceptingFrames', 'g_finalizing', 'CloseCaptureOnGameThread', 'FinalizeRecorderCpuSide', 'Recorder_IsFinalizing', $prototype)) {
+            if (-not $source.Contains($required)) { throw "Patched recorder.cpp is missing expected marker: $required" }
+          }
+
+          # Remove the one-time transfer payload; the actual source is now stored directly in src/asi.
+          $payloadPath = '.github/source-payloads/recorder.cpp.gz.b64'
+          if (Test-Path $payloadPath) { Remove-Item -Force $payloadPath }
+
           git diff --check
-          git add 'src/asi/recorder.cpp' $payloadPath
+          git add -A -- $sourcePath $payloadPath
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m 'fix: complete stop-drain recorder lifecycle patch [skip ci]'
           git push origin HEAD:main
           $releaseSha = (git rev-parse HEAD).Trim()
           "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "patched_source_sha=$((git hash-object src/asi/recorder.cpp).Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "patched_source_sha=$((git hash-object $sourcePath).Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Configure Win32 Release
         run: cmake -S src/asi -B build/win32 -G "Visual Studio 17 2022" -A Win32
