@@ -500,6 +500,8 @@ static void CaptureWithTSDC(IDirect3DDevice9* device) {
     }
 }
 
+static void CloseSyncEvents();
+
 static void FinalizeRecorderCpuSide() {
     // Capture/TSDC has already been drained and released on the D3D9 owner thread.
     // This thread only stops CPU-side producers and the Media Foundation writer.
