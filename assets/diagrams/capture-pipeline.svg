@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="330" viewBox="0 0 1280 330" role="img" aria-labelledby="t d">
+ <title id="t">VANTA capture pipeline</title><desc id="d">A simple diagram of the video and optional audio paths feeding the media writer.</desc>
+ <defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0c0b0e"/><stop offset="1" stop-color="#171014"/></linearGradient>
+  <linearGradient id="red" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#94132d"/><stop offset="1" stop-color="#ed405c"/></linearGradient>
+  <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8" fill="none" stroke="#e84a63" stroke-width="1.5"/></marker>
+ </defs>
+ <rect width="1280" height="330" rx="18" fill="url(#bg)" stroke="#54202c"/>
+ <g font-family="Arial, Helvetica, sans-serif">
+  <text x="38" y="48" fill="#f05a70" font-size="13" letter-spacing="4">CAPTURE PIPELINE</text>
+  <text x="38" y="76" fill="#a99ca2" font-size="15">Bounded, asynchronous stages — simplified overview</text>
+  <g transform="translate(38 130)">
+   <rect width="220" height="112" rx="12" fill="#171419" stroke="#a82a43"/>
+   <text x="20" y="39" fill="#f5edf0" font-size="19" font-weight="700">D3D9 Capture</text>
+   <text x="20" y="68" fill="#aa9da3" font-size="14">Game / device thread</text>
+   <text x="20" y="91" fill="#e85b70" font-size="12" letter-spacing="1">PRESENT</text>
+  </g>
+  <path d="M262 186H322" stroke="#e84a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <g transform="translate(332 130)">
+   <rect width="220" height="112" rx="12" fill="#171419" stroke="#a82a43"/>
+   <text x="20" y="39" fill="#f5edf0" font-size="19" font-weight="700">Frame Queue</text>
+   <text x="20" y="68" fill="#aa9da3" font-size="14">Bounded / ordered</text>
+   <text x="20" y="91" fill="#e85b70" font-size="12" letter-spacing="1">DROP IF FULL</text>
+  </g>
+  <path d="M556 186H616" stroke="#e84a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <g transform="translate(626 130)">
+   <rect width="220" height="112" rx="12" fill="#171419" stroke="#a82a43"/>
+   <text x="20" y="39" fill="#f5edf0" font-size="19" font-weight="700">Media Writer</text>
+   <text x="20" y="68" fill="#aa9da3" font-size="14">Worker thread</text>
+   <text x="20" y="91" fill="#e85b70" font-size="12" letter-spacing="1">H.264 / MP4</text>
+  </g>
+  <path d="M850 186H910" stroke="#e84a63" stroke-width="2" marker-end="url(#arrow)"/>
+  <g transform="translate(920 130)">
+   <rect width="300" height="112" rx="12" fill="#211117" stroke="#d63a55" stroke-width="1.5"/>
+   <text x="22" y="40" fill="#fff1f3" font-size="21" font-weight="700">MP4 Output</text>
+   <text x="22" y="69" fill="#c3aeb5" font-size="14">Finalized recording file</text>
+   <text x="22" y="92" fill="#f05a70" font-size="12" letter-spacing="1">MEDIA FOUNDATION</text>
+  </g>
+  <g transform="translate(455 270)">
+   <rect width="250" height="38" rx="9" fill="#111015" stroke="#713041"/>
+   <text x="125" y="24" text-anchor="middle" fill="#c6b7bd" font-size="13">Optional WASAPI loopback audio</text>
+  </g>
+  <path d="M580 267V252" stroke="#a53a50" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrow)"/>
+  <text x="1240" y="30" text-anchor="end" fill="#84777d" font-size="11">TSDC is an optional experimental capture path</text>
+ </g>
+</svg>
