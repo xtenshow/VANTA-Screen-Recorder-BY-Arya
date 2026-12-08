@@ -45,7 +45,7 @@ jobs:
           finally { $outputStream.Dispose(); $gzip.Dispose(); $inputStream.Dispose() }
 
           $source = Get-Content -Raw 'src/asi/recorder.cpp'
-          foreach ($marker in @('g_acceptingFrames', 'g_finalizing', 'CloseCaptureOnGameThread', 'FinalizeRecorderCpuSide', 'Recorder_IsFinalizing')) {
+          foreach ($marker in @('g_acceptingFrames', 'g_finalizing', 'CloseCaptureOnGameThread', 'FinalizeRecorderCpuSide', 'Recorder_IsFinalizing', 'static void CloseSyncEvents();')) {
             if (-not $source.Contains($marker)) { throw "Patched recorder.cpp is missing expected marker: $marker" }
           }
 
@@ -54,7 +54,7 @@ jobs:
           git add 'src/asi/recorder.cpp' $payloadPath
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'fix: apply stop-drain recorder lifecycle patch [skip ci]'
+          git commit -m 'fix: complete stop-drain recorder lifecycle patch [skip ci]'
           git push origin HEAD:main
           $releaseSha = (git rev-parse HEAD).Trim()
           "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -117,7 +117,9 @@ jobs:
           '@ | Set-Content -Encoding UTF8 (Join-Path $pkg 'README-INSTALL.txt')
 
           Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath (Join-Path $dist 'VANTA-SA-MP-Game-Files.zip') -Force
-          git archive --format=zip --output=(Join-Path $dist 'VANTA-Source.zip') HEAD
+          $sourceZip = Join-Path $dist 'VANTA-Source.zip'
+          git archive --format=zip "--output=$sourceZip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the source archive.' }
 
           $shaLines = @()
           foreach ($file in @('VANTA-SA-MP-Game-Files.zip', 'VANTA-Source.zip')) {
