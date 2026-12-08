@@ -72,6 +72,9 @@ static std::atomic<bool> g_hookReady{false};
 static std::atomic<bool> g_recording{false};
 static std::atomic<bool> g_paused{false};
 static std::atomic<bool> g_audioStop{false};
+static std::atomic<bool> g_acceptingFrames{false};
+static std::atomic<bool> g_finalizing{false};
+static std::atomic<bool> g_captureClosed{false};
 static std::atomic<bool> g_writerFailed{false};
 static std::atomic<UINT> g_droppedFrames{0};
 static std::atomic<UINT> g_writtenFrames{0};
@@ -84,6 +87,7 @@ static std::deque<Packet> g_videoQueue;
 static std::deque<Packet> g_audioQueue;
 static std::thread g_writerThread;
 static std::thread g_audioThread;
+static std::thread g_finalizerThread;
 static HANDLE g_audioReadyEvent = nullptr;
 static HANDLE g_audioGoEvent = nullptr;
 static HANDLE g_writerReadyEvent = nullptr;
@@ -371,7 +375,9 @@ static void LegacyHarvest() {
     }
 }
 static void CaptureFrame(IDirect3DDevice9* device) {
-    if (!g_recording.load() || g_paused.load() || !device) return;
+    if (!g_recording.load(std::memory_order_acquire) ||
+        !g_acceptingFrames.load(std::memory_order_acquire) ||
+        g_paused.load() || !device) return;
     if (g_surfaceDevice == device) LegacyHarvest();
 
     LARGE_INTEGER now{};
@@ -444,7 +450,8 @@ static void ShutdownCaptureOnGameThread() {
 }
 
 static void CaptureWithTSDC(IDirect3DDevice9* device) {
-    if (!device || !g_recording.load() || g_paused.load()) return;
+    if (!device || !g_recording.load(std::memory_order_acquire) ||
+        !g_acceptingFrames.load(std::memory_order_acquire) || g_paused.load()) return;
 
     // TSDC is experimental and opt-in; the default is the async ring-buffer path.
     if (!g_useTSDC.load() && !g_tsdcActive.load()) {
@@ -493,26 +500,63 @@ static void CaptureWithTSDC(IDirect3DDevice9* device) {
     }
 }
 
-static void FinishStopOnGameThread() {
-    ShutdownCaptureOnGameThread();
-    g_paused.store(false);
-    g_audioStop.store(true);
-    g_recording.store(false);
-    g_stopRequested.store(false);
+static void CloseSyncEvents();
+
+static void FinalizeRecorderCpuSide() {
+    // D3D9/TSDC has already been drained and released on the device-owning thread.
+    // This worker only stops CPU-side producers and waits for Media Foundation.
+    g_audioStop.store(true, std::memory_order_release);
     g_queueCv.notify_all();
+    if (g_audioThread.joinable())
+        g_audioThread.join();
+
+    // All producers are now stopped. The writer may drain remaining packets and exit.
+    g_recording.store(false, std::memory_order_release);
+    g_queueCv.notify_all();
+    if (g_writerThread.joinable())
+        g_writerThread.join();
+
+    CloseSyncEvents();
+    g_stopRequested.store(false, std::memory_order_release);
+    g_captureClosed.store(false, std::memory_order_release);
+    g_finalizing.store(false, std::memory_order_release);
+}
+
+static void CloseCaptureOnGameThread() {
+    bool expected = false;
+    if (!g_captureClosed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return;
+
+    // Close the capture boundary, but keep recording true while accepted TSDC
+    // callbacks submit their final frames during ShutdownCaptureOnGameThread().
+    g_acceptingFrames.store(false, std::memory_order_release);
+    ShutdownCaptureOnGameThread();
+    g_paused.store(false, std::memory_order_release);
+    g_queueCv.notify_all();
+
+    try {
+        if (g_finalizerThread.joinable())
+            g_finalizerThread.join();
+        g_finalizerThread = std::thread(FinalizeRecorderCpuSide);
+    } catch (...) {
+        // Fallback preserves ordering if thread creation fails.
+        FinalizeRecorderCpuSide();
+    }
 }
 
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
     HWND window, const RGNDATA* dirty) {
     DWORD noThread = 0;
     g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
-    const bool stopRequested = g_stopRequested.load();
-    const bool failedOrStopped = !g_recording.load() &&
+    const bool stopRequested = g_stopRequested.load(std::memory_order_acquire);
+    const bool failedOrStopped = !g_recording.load(std::memory_order_acquire) &&
         (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr);
 
     if (stopRequested || failedOrStopped) {
-        FinishStopOnGameThread();
-    } else if (g_recording.load() && !g_paused.load()) {
+        g_finalizing.store(true, std::memory_order_release);
+        CloseCaptureOnGameThread();
+    } else if (g_recording.load(std::memory_order_acquire) &&
+               g_acceptingFrames.load(std::memory_order_acquire) && !g_paused.load()) {
         CaptureWithTSDC(device);
     }
     return g_originalPresent(device, source, target, window, dirty);
@@ -791,9 +835,12 @@ static void WriterMain() {
             {
                 std::unique_lock<std::mutex> lock(g_queueMutex);
                 g_queueCv.wait(lock, [] {
-                    return !g_videoQueue.empty() || !g_audioQueue.empty() || !g_recording.load();
+                    return !g_videoQueue.empty() || !g_audioQueue.empty() ||
+                           !g_recording.load(std::memory_order_acquire) ||
+                           g_writerFailed.load(std::memory_order_acquire);
                 });
-                if (g_videoQueue.empty() && g_audioQueue.empty() && !g_recording.load()) break;
+                if (g_videoQueue.empty() && g_audioQueue.empty() &&
+                    !g_recording.load(std::memory_order_acquire)) break;
                 if (!g_videoQueue.empty() && !g_audioQueue.empty()) {
                     if (g_audioQueue.front().time <= g_videoQueue.front().time) {
                         packet = std::move(g_audioQueue.front()); g_audioQueue.pop_front();
@@ -844,6 +891,9 @@ static void CloseSyncEvents() {
     if (g_writerGoEvent) { CloseHandle(g_writerGoEvent); g_writerGoEvent = nullptr; }
 }
 static void FailedStartCleanup() {
+    g_acceptingFrames.store(false, std::memory_order_release);
+    g_finalizing.store(false, std::memory_order_release);
+    g_captureClosed.store(false, std::memory_order_release);
     g_recording = false;
     g_audioStop = true;
     g_stopRequested = false;
@@ -858,7 +908,12 @@ static void FailedStartCleanup() {
     ReleaseCaptureSurfaces();
 }
 static bool StartRecorder(const Config& requested) {
-    if (g_recording.load()) { SetError("Recorder is already running"); return false; }
+    if (g_recording.load() || g_finalizing.load()) {
+        SetError("Recorder is already running or finalizing");
+        return false;
+    }
+    if (g_finalizerThread.joinable())
+        g_finalizerThread.join();
     if (g_tsdcActive.load() || g_stopRequested.load()) {
         SetError("The previous capture session is still shutting down");
         return false;
@@ -886,6 +941,9 @@ static bool StartRecorder(const Config& requested) {
     g_tsdcLastMaxPresentUs = 0;
     g_tsdcLastReadbackAvgUs = 0;
     g_stopRequested = false;
+    g_acceptingFrames.store(false, std::memory_order_release);
+    g_finalizing.store(false, std::memory_order_release);
+    g_captureClosed.store(false, std::memory_order_release);
     g_captureDrainMode.store(false, std::memory_order_release);
     g_tsdcAttempted = false;
     g_writerFailed = false;
@@ -933,7 +991,8 @@ static bool StartRecorder(const Config& requested) {
     LARGE_INTEGER qpf{}; QueryPerformanceFrequency(&qpf); g_qpcFrequency = qpf;
     g_startQpcHns = QpcHns();
     g_pauseAccumHns = 0;
-    g_recording = true;
+    g_recording.store(true, std::memory_order_release);
+    g_acceptingFrames.store(true, std::memory_order_release);
     if (g_writerGoEvent) SetEvent(g_writerGoEvent);
     if (g_audioGoEvent) SetEvent(g_audioGoEvent);
     return true;
@@ -942,26 +1001,23 @@ static void StopRecorder() {
     const DWORD ownerThread = g_presentThreadId.load();
     const bool onDeviceThread = ownerThread != 0 && ownerThread == GetCurrentThreadId();
 
-    if (g_recording.load()) {
-        g_stopRequested.store(true);
-        if (!onDeviceThread)
-            return;
-        // The usual MoonLoader call is on the game's render thread. In that case
-        // it is safe to drain and release D3D9 resources immediately here.
-        FinishStopOnGameThread();
-    } else if (onDeviceThread &&
-               (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr)) {
-        FinishStopOnGameThread();
-    }
+    if (!g_recording.load(std::memory_order_acquire))
+        return;
 
-    // Stop requests made on a non-device thread are completed by the next Present;
-    // their joinable threads are joined by the next StartRecorder call.
-    if (onDeviceThread) {
-        if (g_audioThread.joinable()) g_audioThread.join();
-        g_queueCv.notify_all();
-        if (g_writerThread.joinable()) g_writerThread.join();
-        CloseSyncEvents();
-    }
+    bool expected = false;
+    if (!g_finalizing.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return;
+
+    // Stop accepting new frames immediately. TSDC's already accepted work is
+    // still allowed to submit until the next device-thread drain completes.
+    g_acceptingFrames.store(false, std::memory_order_release);
+    g_stopRequested.store(true, std::memory_order_release);
+    g_queueCv.notify_all();
+
+    // Lua/UI may call from a non-device thread. HookPresent performs the D3D9
+    // drain on the owner thread; the finalizer then handles CPU-side joins.
+    if (onDeviceThread)
+        CloseCaptureOnGameThread();
 }
 
 extern "C" __declspec(dllexport) int __cdecl Recorder_Start(int width, int height, int fps, int bitrate, int audio) {
@@ -987,6 +1043,7 @@ extern "C" __declspec(dllexport) void __cdecl Recorder_Pause(int pause) {
 }
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsReady() { return g_hookReady.load() ? 1 : 0; }
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsRecording() { return g_recording.load() ? 1 : 0; }
+extern "C" __declspec(dllexport) int __cdecl Recorder_IsFinalizing() { return g_finalizing.load(std::memory_order_acquire) ? 1 : 0; }
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsPaused() { return g_paused.load() ? 1 : 0; }
 extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetDropped() {
     UINT total = g_droppedFrames.load() + g_tsdcDroppedFinal.load();
