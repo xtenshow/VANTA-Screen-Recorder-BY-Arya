@@ -17,13 +17,6 @@ VANTA is an in-game screen recorder for **Grand Theft Auto: San Andreas and SA-M
 
 This repository is **source only**. It contains the C++ and Lua sources plus project documentation; compiled ASI, DLL, EXE, installer, video sample, and release packages are not committed.
 
-## The interface
-
-<div align="center">
-  <img src="assets/screenshots/vanta-recorder-ui.webp" alt="Actual VANTA Screen Recorder in-game interface" width="428">
-  <p><sub>The supplied screenshot of the real VANTA recorder panel.</sub></p>
-</div>
-
 ## Key features
 
 | Area | Details |
