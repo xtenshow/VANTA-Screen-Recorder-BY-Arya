@@ -20,7 +20,7 @@
 
 **VANTA** is an in-game screen recorder for **Grand Theft Auto: San Andreas and SA-MP**. It combines a native Direct3D 9 capture/encoding core with a MoonLoader + mimgui interface, so recording can be started and controlled from inside the game.
 
-This repository contains **source code and documentation only**. It intentionally does not contain ready-built \`.asi\`, \`.dll\`, \`.exe\`, installer, or release packages.
+This repository contains **source code and documentation only**. It intentionally does not contain ready-built <code>.asi</code>, <code>.dll</code>, <code>.exe</code>, installer, or release packages.
 
 > The project is designed to keep capture work away from the game's critical path where possible. Actual frame-rate impact and recording stability depend on the machine, graphics driver, game setup, and selected recording settings.
 
@@ -28,7 +28,7 @@ This repository contains **source code and documentation only**. It intentionall
 
 | Area | What is included |
 |---|---|
-| In-game controls | Open the VANTA panel with \`/record\`; start, pause/resume, and save/stop a recording without leaving the game. |
+| In-game controls | Open the VANTA panel with <code>/record</code>; start, pause/resume, and save/stop a recording without leaving the game. |
 | Capture core | Direct3D 9 Present hook with an asynchronous ring-buffer path. |
 | Optional TSDC | Experimental striped GPU readback path, disabled by default and exposed under Advanced settings. |
 | Video | H.264 MP4 encoding through Windows Media Foundation. |
@@ -44,7 +44,7 @@ This repository contains **source code and documentation only**. It intentionall
 - **Audio:** optional system audio.
 - **Advanced:** experimental TSDC capture. Leave it off unless you are specifically testing that path.
 
-The UI source currently identifies itself as **revision 1.1** in its header. The in-game footer still displays \`VANTA 1.0\`.
+The UI source currently identifies itself as **revision 1.1** in its header. The in-game footer still displays <code>VANTA 1.0</code>.
 
 ## Quick start
 
@@ -52,11 +52,11 @@ VANTA is a source project; you must build the native plugin yourself.
 
 1. Install the requirements listed in [Building from source](docs/BUILDING.md).
 2. Build the Win32 target with CMake and Visual Studio.
-3. Put the resulting \`SA-MP-Recorder.asi\` beside \`gta_sa.exe\`.
-4. Copy [\`src/moonloader/SA-MP-Recorder.lua\`](src/moonloader/SA-MP-Recorder.lua) into the game's \`moonloader\` folder.
-5. Launch the game and enter \`/record\`.
+3. Put the resulting <code>SA-MP-Recorder.asi</code> beside <code>gta_sa.exe</code>.
+4. Copy [<code>src/moonloader/SA-MP-Recorder.lua</code>](src/moonloader/SA-MP-Recorder.lua) into the game's <code>moonloader</code> folder.
+5. Launch the game and enter <code>/record</code>.
 
-The MoonLoader script expects the native plugin to be named **\`SA-MP-Recorder.asi\`** and to be located beside the game executable. Recordings are written to the game's \`Recordings\` folder.
+The MoonLoader script expects the native plugin to be named **<code>SA-MP-Recorder.asi</code>** and to be located beside the game executable. Recordings are written to the game's <code>Recordings</code> folder.
 
 ## Source layout
 

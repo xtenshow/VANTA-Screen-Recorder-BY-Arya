@@ -1,0 +1,35 @@
+# Native build output
+/build/
+/out/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt/
+/cmake_install.cmake
+/Makefile
+*.asi
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.o
+*.lib
+*.exp
+
+# IDE / tooling
+.vs/
+.idea/
+.vscode/
+compile_commands.json
+
+# Game output and local diagnostics
+/Recordings/
+*.mp4
+*.profile.csv
+moonloader.log
+
+# OS / misc
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
