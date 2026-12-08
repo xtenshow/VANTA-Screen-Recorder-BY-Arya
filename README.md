@@ -3,6 +3,12 @@
   <p><strong>In-game recording for GTA San Andreas and SA-MP.</strong></p>
   <p>Native C++ capture core · MoonLoader / Lua interface · Windows x86</p>
   <p>
+    <a href="https://github.com/xtenshow/VANTA-Screen-Recorder-BY-Arya/actions/workflows/build-windows.yml"><img src="https://github.com/xtenshow/VANTA-Screen-Recorder-BY-Arya/actions/workflows/build-windows.yml/badge.svg" alt="Build and release"></a>
+    <a href="https://img.shields.io/github/v/release/xtenshow/VANTA-Screen-Recorder-BY-Arya?include_prereleases&label=release"><img src="https://img.shields.io/github/v/release/xtenshow/VANTA-Screen-Recorder-BY-Arya?include_prereleases&label=release" alt="Latest release"></a>
+  </p>
+  <p>
+    <a href="https://github.com/xtenshow/VANTA-Screen-Recorder-BY-Arya/releases">Downloads</a> ·
+    <a href="docs/INSTALLATION.md">Installation & prerequisites</a> ·
     <a href="docs/BUILDING.md">Build from source</a> ·
     <a href="docs/ARCHITECTURE.md">Capture architecture</a> ·
     <a href="docs/README_FA.md">راهنمای فارسی</a>
@@ -15,7 +21,11 @@
 
 VANTA is an in-game screen recorder for **Grand Theft Auto: San Andreas and SA-MP**. It pairs a native Direct3D 9 capture and encoding core with a MoonLoader + mimgui interface, so recording can be controlled without leaving the game.
 
-This repository is **source only**. It contains the C++ and Lua sources plus project documentation; compiled ASI, DLL, EXE, installer, video sample, and release packages are not committed.
+## Downloads
+
+Open the **[GitHub Releases](https://github.com/xtenshow/VANTA-Screen-Recorder-BY-Arya/releases)** page and download `VANTA-SA-MP-Game-Files.zip` from the newest release. That package contains the native ASI plugin, the MoonLoader script, and an installation/prerequisites guide. A separate source archive and SHA-256 checksums are published alongside it.
+
+The first release is marked **pre-release** because the stop/finalization changes have been applied at source level, but long-duration in-game validation is still required. Please read [Known issues and validation status](docs/KNOWN_ISSUES.md) before relying on long recordings.
 
 ## Key features
 
@@ -27,6 +37,7 @@ This repository is **source only**. It contains the C++ and Lua sources plus pro
 | Experimental TSDC | Optional striped readback path, disabled by default. |
 | Video output | H.264 video in MP4 through Windows Media Foundation. |
 | Audio | Optional system-output capture through WASAPI loopback. This is not microphone recording. |
+| Saving state | The interface reports `SAVING MP4...` while the writer drains and finalizes. |
 | Status and settings | Recording time, written/dropped frame counts, pause/readiness state, resolution, frame rate, bitrate, and audio controls. |
 
 ## Capture architecture
@@ -37,14 +48,30 @@ This repository is **source only**. It contains the C++ and Lua sources plus pro
 
 The standard ring-buffer path is the recommended starting point. TSDC divides readback into stripes and schedules bounded work over multiple Present calls; it remains experimental and may behave differently across GPUs and drivers. A dedicated writer thread handles media output, while optional WASAPI loopback supplies system audio.
 
-## Performance principles
+## Prerequisites
 
-- Keep Direct3D 9 device operations on the game/device-owning thread.
-- Use delayed GPU-query readback and a small, bounded frame ring instead of waiting synchronously for every frame.
-- Keep frame pools and queues bounded; drop frames under pressure rather than allowing unbounded work or stalling Present.
-- Move CPU-side copying and media writing away from the render path. The writer thread runs below normal priority.
+For the exact dependency list, version guidance, and official download locations, see **[Installation & prerequisites](docs/INSTALLATION.md)**.
 
-These are design goals, not a promise of zero frame-rate impact. Results depend on the game setup, GPU, drivers, and recording settings.
+At minimum, a game installation needs:
+
+- A 32-bit GTA San Andreas installation with a compatible SA-MP client.
+- An ASI Loader to load `SA-MP-Recorder.asi`.
+- MoonLoader and the `mimgui` module for the in-game interface.
+- The `inicfg`, LuaJIT `ffi`, and `bit` modules supplied by the MoonLoader environment.
+- Windows with Media Foundation available. Windows 10/11 N editions need Microsoft's Media Feature Pack.
+
+VANTA does **not** redistribute GTA San Andreas, SA-MP, MoonLoader, ASI Loader, or mimgui. Download those components from their respective project pages.
+
+## Quick installation
+
+1. Install the prerequisites listed in [Installation & prerequisites](docs/INSTALLATION.md). Do not install a second ASI Loader if one is already working in your game directory.
+2. Extract `VANTA-SA-MP-Game-Files.zip` from the latest release.
+3. Copy `SA-MP-Recorder.asi` into the folder containing `gta_sa.exe`.
+4. Copy `moonloader/SA-MP-Recorder.lua` into the game's `moonloader` folder.
+5. Keep the filename `SA-MP-Recorder.asi` unchanged; the Lua interface loads that exact path.
+6. Launch GTA San Andreas / SA-MP and enter `/record` in chat.
+
+Recordings are saved in the game's `Recordings` folder. The downloadable package includes a plain-text copy of these steps.
 
 ## Recording settings
 
@@ -57,78 +84,48 @@ These are design goals, not a promise of zero frame-rate impact. Results depend 
 | Capture mode | Standard ring buffer (recommended) or experimental TSDC (off by default) |
 | Preferences | Saved through the Lua interface's INI configuration |
 
-## Installation
+## Stop / finalization update
 
-VANTA needs a **32-bit GTA San Andreas / SA-MP** setup, an ASI Loader, MoonLoader, mimgui, and the MoonLoader INI configuration module (`inicfg`).
+The current source separates the capture boundary from writer shutdown:
 
-1. Build the native plugin locally using the [build instructions](docs/BUILDING.md).
-2. Place the resulting `SA-MP-Recorder.asi` beside `gta_sa.exe`.
-3. Copy `src/moonloader/SA-MP-Recorder.lua` into the game's `moonloader` folder.
-4. Launch GTA San Andreas / SA-MP and enter `/record` in chat.
+- New Present-frame capture is closed before the writer is stopped.
+- D3D9 and TSDC drain/release remain on the device-owning game thread.
+- Accepted TSDC drain callbacks can still submit their final frames while capture is closing.
+- The audio producer is stopped and joined before the writer is told that no more samples can arrive.
+- The writer drains both queues before Media Foundation finalization.
+- CPU-side joins and finalization run on a dedicated finalizer thread.
+- `Recorder_IsFinalizing()` and the Lua `SAVING MP4...` state expose the saving phase.
 
-Keep the native plugin filename as `SA-MP-Recorder.asi`; the Lua loader expects that exact name. Recordings are saved in the game's `Recordings` folder.
+This is an **implemented source-level change, not proof that the reported long-recording crash is fixed**. A successful CI build verifies compilation and packaging only; it does not replace recording and MP4 playback tests inside SA-MP. See [Known issues](docs/KNOWN_ISSUES.md).
 
 ## Build from source
 
-**Requirements:** Windows with the Win32 build target, Visual Studio 2022 with *Desktop development with C++* and a Windows SDK, CMake 3.20 or newer, and internet access during the first configure so CMake FetchContent can retrieve MinHook v1.3.4.
+Build requirements are Visual Studio 2022 with the **Desktop development with C++** workload and a Windows SDK, CMake 3.20+, and internet access on first configure to fetch MinHook v1.3.4. The build targets **Win32 / x86**, not x64.
 
-Run these commands from the repository root in a Developer PowerShell for Visual Studio:
-
-```powershell
+~~~powershell
 cmake -S src/asi -B build/win32 -G "Visual Studio 17 2022" -A Win32
 cmake --build build/win32 --config Release
-```
+~~~
 
-The expected output is `build/win32/Release/SA-MP-Recorder.asi` (the exact path may vary by generator). Build output is local and ignored by Git. See [Building VANTA](docs/BUILDING.md) for the full requirements and test notes.
+See [Building VANTA](docs/BUILDING.md) for the full build and CI details. MinHook is fetched and statically linked during the build; end users do not need a separate MinHook installation.
 
 ## Project structure
 
-```text
+~~~text
 VANTA-Screen-Recorder-BY-Arya/
-├── assets/
-│   ├── branding/
-│   │   ├── vanta-banner.svg
-│   │   └── tensho-channel-artwork.webp
-│   ├── diagrams/
-│   │   └── capture-pipeline.svg
-├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── BUILDING.md
-│   ├── CONTRIBUTING.md
-│   ├── LICENSING.md
-│   └── README_FA.md
+├── .github/workflows/       # Win32 build and release automation
+├── assets/                 # Repository artwork and diagrams
+├── docs/                   # Installation, architecture, build, and validation notes
 ├── src/
 │   ├── asi/                 # Native C++ recorder core
-│   └── moonloader/           # MoonLoader Lua interface
-├── .gitignore
+│   └── moonloader/          # MoonLoader Lua interface
 ├── CHANGELOG.md
 ├── README.md
 └── THIRD_PARTY_NOTICES.md
-```
-
-## You're invited
-
-<table>
-  <tr>
-    <td align="center" width="32%">
-      <img src="assets/branding/tensho-channel-artwork.webp" alt="Original Tensho Records Telegram channel artwork" width="180">
-    </td>
-    <td valign="middle">
-      <sub>YOU'RE INVITED</sub><br>
-      <strong>JOIN OUR CHANNEL</strong><br>
-      <a href="https://t.me/TenshoRecords">@TenshoRecords</a>
-    </td>
-  </tr>
-</table>
-
-Project updates and community posts are shared on the official Telegram channel.
+~~~
 
 ## Credits
 
 **A project by Arya.**
 
----
-
-<div align="center">
-  <sub>VANTA Screen Recorder · Source only · No prebuilt binaries</sub>
-</div>
+Community updates: [@TenshoRecords](https://t.me/TenshoRecords)
