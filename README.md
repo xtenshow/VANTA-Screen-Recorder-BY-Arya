@@ -91,8 +91,6 @@ VANTA-Screen-Recorder-BY-Arya/
 │   │   └── tensho-channel-artwork.webp
 │   ├── diagrams/
 │   │   └── capture-pipeline.svg
-│   └── screenshots/
-│       └── vanta-recorder-ui.webp
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── BUILDING.md
