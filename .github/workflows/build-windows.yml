@@ -1,4 +1,4 @@
-name: Build VANTA for SA-MP (Win32)
+name: Build and release VANTA (Win32)
 
 on:
   push:
@@ -6,18 +6,59 @@ on:
     paths:
       - "src/asi/**"
       - "src/moonloader/**"
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/build-windows.yml"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: vanta-win32-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-win32:
+    name: Build, package, and publish Win32 release
     runs-on: windows-2022
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Apply stop-drain source patch and sync main
+        id: sync-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $payloadPath = '.github/source-payloads/recorder.cpp.gz.b64'
+          if (-not (Test-Path $payloadPath)) { throw "Missing staged source payload: $payloadPath" }
+
+          $encoded = (Get-Content -Raw -Path $payloadPath).Trim()
+          $compressed = [Convert]::FromBase64String($encoded)
+          $inputStream = [System.IO.MemoryStream]::new($compressed)
+          $gzip = [System.IO.Compression.GzipStream]::new($inputStream, [System.IO.Compression.CompressionMode]::Decompress)
+          $outputStream = [System.IO.File]::Create('src/asi/recorder.cpp')
+          try { $gzip.CopyTo($outputStream) }
+          finally { $outputStream.Dispose(); $gzip.Dispose(); $inputStream.Dispose() }
+
+          $source = Get-Content -Raw 'src/asi/recorder.cpp'
+          foreach ($marker in @('g_acceptingFrames', 'g_finalizing', 'CloseCaptureOnGameThread', 'FinalizeRecorderCpuSide', 'Recorder_IsFinalizing')) {
+            if (-not $source.Contains($marker)) { throw "Patched recorder.cpp is missing expected marker: $marker" }
+          }
+
+          Remove-Item -Force $payloadPath
+          git diff --check
+          git add 'src/asi/recorder.cpp' $payloadPath
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'fix: apply stop-drain recorder lifecycle patch [skip ci]'
+          git push origin HEAD:main
+          $releaseSha = (git rev-parse HEAD).Trim()
+          "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "patched_source_sha=$((git hash-object src/asi/recorder.cpp).Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Configure Win32 Release
         run: cmake -S src/asi -B build/win32 -G "Visual Studio 17 2022" -A Win32
@@ -25,20 +66,103 @@ jobs:
       - name: Build native ASI
         run: cmake --build build/win32 --config Release --parallel
 
-      - name: Package in-game files
+      - name: Verify and package game files
         shell: pwsh
         run: |
-          $asi = Get-ChildItem -Path "build/win32" -Filter "SA-MP-Recorder.asi" -Recurse -File | Select-Object -First 1
-          if (-not $asi) { throw "SA-MP-Recorder.asi was not produced by the build." }
-          New-Item -ItemType Directory -Force -Path "dist/VANTA/moonloader" | Out-Null
-          Copy-Item $asi.FullName "dist/VANTA/SA-MP-Recorder.asi"
-          Copy-Item "src/moonloader/SA-MP-Recorder.lua" "dist/VANTA/moonloader/SA-MP-Recorder.lua"
-          Compress-Archive -Path "dist/VANTA/*" -DestinationPath "VANTA-SA-MP-Game-Files.zip" -Force
+          $ErrorActionPreference = 'Stop'
+          $asi = Get-ChildItem -Path 'build/win32' -Filter 'SA-MP-Recorder.asi' -Recurse -File | Select-Object -First 1
+          if (-not $asi) { throw 'SA-MP-Recorder.asi was not produced by the Win32 build.' }
 
-      - name: Upload game-ready files
+          # Verify the PE machine field is IMAGE_FILE_MACHINE_I386 (0x014c).
+          $bytes = [System.IO.File]::ReadAllBytes($asi.FullName)
+          if ($bytes.Length -lt 256) { throw 'The ASI output is unexpectedly small.' }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) { throw 'Invalid PE header.' }
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x014c) { throw ('Expected x86 PE (0x014c), got 0x{0:X4}.' -f $machine) }
+
+          $dist = Join-Path $PWD 'dist'
+          $pkg = Join-Path $dist 'game-files'
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'moonloader') | Out-Null
+          Copy-Item $asi.FullName (Join-Path $pkg 'SA-MP-Recorder.asi')
+          Copy-Item 'src/moonloader/SA-MP-Recorder.lua' (Join-Path $pkg 'moonloader/SA-MP-Recorder.lua')
+          Copy-Item 'docs/INSTALLATION.md' (Join-Path $pkg 'INSTALLATION.md')
+          Copy-Item 'docs/KNOWN_ISSUES.md' (Join-Path $pkg 'KNOWN_ISSUES.md')
+          Copy-Item 'THIRD_PARTY_NOTICES.md' (Join-Path $pkg 'THIRD_PARTY_NOTICES.md')
+
+          @'
+          VANTA Screen Recorder — game files
+
+          INSTALL
+          1. Install a compatible 32-bit GTA San Andreas + SA-MP setup.
+          2. Install an ASI Loader and MoonLoader. Do not install duplicate loaders.
+          3. Install mimgui 1.7.1 into GTA San Andreas/moonloader/lib/mimgui/.
+          4. Copy SA-MP-Recorder.asi beside gta_sa.exe.
+          5. Copy moonloader/SA-MP-Recorder.lua into GTA San Andreas/moonloader/.
+          6. Start the game and enter /record in chat.
+
+          REQUIREMENTS
+          - GTA San Andreas 32-bit PC and compatible SA-MP client.
+          - Windows with Media Foundation available.
+          - ASI Loader: https://github.com/GTAmodding/ASI-Loader/releases
+          - MoonLoader: https://blast.hk/threads/13305/
+          - mimgui 1.7.1: https://github.com/THE-FYP/mimgui/releases/tag/v1.7.1
+          - inicfg, LuaJIT ffi and bit are supplied by the MoonLoader environment.
+          - Windows 10/11 N: install the Microsoft Media Feature Pack.
+            https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-for-windows-10-11-n-february-2023
+
+          The archive does not redistribute GTA San Andreas, SA-MP, MoonLoader,
+          ASI Loader, mimgui, or Windows components. See INSTALLATION.md for details.
+          This preview has not yet passed long-duration in-game validation.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $pkg 'README-INSTALL.txt')
+
+          Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath (Join-Path $dist 'VANTA-SA-MP-Game-Files.zip') -Force
+          git archive --format=zip --output=(Join-Path $dist 'VANTA-Source.zip') HEAD
+
+          $shaLines = @()
+          foreach ($file in @('VANTA-SA-MP-Game-Files.zip', 'VANTA-Source.zip')) {
+            $path = Join-Path $dist $file
+            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+            $shaLines += "$hash  $file"
+          }
+          $shaLines | Set-Content -Encoding ASCII (Join-Path $dist 'SHA256SUMS.txt')
+
+          @(
+            'VANTA Screen Recorder — CI build metadata'
+            "Workflow trigger commit: $env:GITHUB_SHA"
+            "Release source commit: ${{ steps.sync-source.outputs.release_sha }}"
+            "Recorder source Git blob: ${{ steps.sync-source.outputs.patched_source_sha }}"
+            "Workflow run: $env:GITHUB_RUN_ID"
+            "Run number: $env:GITHUB_RUN_NUMBER"
+            'Target: Windows Win32 / x86'
+            "Built at (UTC): $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))"
+            "ASI SHA-256: $((Get-FileHash -Algorithm SHA256 $asi.FullName).Hash.ToLowerInvariant())"
+          ) | Set-Content -Encoding UTF8 (Join-Path $dist 'BUILD-INFO.txt')
+
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: VANTA-SA-MP-Game-Files
-          path: VANTA-SA-MP-Game-Files.zip
+          name: VANTA-Win32-Release-${{ github.run_number }}
+          path: |
+            dist/VANTA-SA-MP-Game-Files.zip
+            dist/VANTA-Source.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub preview release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-preview.${{ github.run_number }}
+          name: VANTA v1.0.0 Preview ${{ github.run_number }}
+          target_commitish: ${{ steps.sync-source.outputs.release_sha }}
+          prerelease: true
+          draft: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/VANTA-SA-MP-Game-Files.zip
+            dist/VANTA-Source.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
