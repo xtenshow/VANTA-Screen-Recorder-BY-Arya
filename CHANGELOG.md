@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.0.0-preview (upcoming)
 
-- Set up a dedicated VANTA Screen Recorder source repository.
-- Moved the native C++ capture core into a focused source layout.
-- Replaced the older bundled MoonLoader script with the latest separately supplied Lua UI revision 1.1.
-- Added English and Persian project documentation, architecture notes, and local build instructions.
-- Kept the repository source-only: no ASI, DLL, EXE, installer, packaged release, or binary build workflow is included.
+- Applied the stop/drain lifecycle change in the native recorder core.
+- Added `Recorder_IsFinalizing()` and the Lua `SAVING MP4...` status.
+- Added Win32 x86 GitHub Actions build and preview-release packaging.
+- Added end-user prerequisites, install instructions, native build requirements, known-issue notes, and checksum generation.
+
+This is a preview release. Long-duration in-game stability and MP4 playback remain to be validated.
