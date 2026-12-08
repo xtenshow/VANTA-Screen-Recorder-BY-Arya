@@ -1,5 +1,4 @@
 #define WIN32_LEAN_AND_MEAN
-// VANTA stop/drain lifecycle: capture closes before audio and writer finalization.
 #define NOMINMAX
 #define _WIN32_WINNT 0x0601
 
@@ -501,17 +500,15 @@ static void CaptureWithTSDC(IDirect3DDevice9* device) {
     }
 }
 
-static void CloseSyncEvents();
-
 static void FinalizeRecorderCpuSide() {
-    // D3D9/TSDC has already been drained and released on the device-owning thread.
-    // This worker only stops CPU-side producers and waits for Media Foundation.
+    // Capture/TSDC has already been drained and released on the D3D9 owner thread.
+    // This thread only stops CPU-side producers and the Media Foundation writer.
     g_audioStop.store(true, std::memory_order_release);
     g_queueCv.notify_all();
     if (g_audioThread.joinable())
         g_audioThread.join();
 
-    // All producers are now stopped. The writer may drain remaining packets and exit.
+    // No producer can enqueue after audio exits and capture is closed.
     g_recording.store(false, std::memory_order_release);
     g_queueCv.notify_all();
     if (g_writerThread.joinable())
@@ -523,26 +520,29 @@ static void FinalizeRecorderCpuSide() {
     g_finalizing.store(false, std::memory_order_release);
 }
 
-static void CloseCaptureOnGameThread() {
+static void StartRecorderFinalizer() {
     bool expected = false;
     if (!g_captureClosed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return;
 
-    // Close the capture boundary, but keep recording true while accepted TSDC
-    // callbacks submit their final frames during ShutdownCaptureOnGameThread().
-    g_acceptingFrames.store(false, std::memory_order_release);
-    ShutdownCaptureOnGameThread();
-    g_paused.store(false, std::memory_order_release);
     g_queueCv.notify_all();
-
     try {
         if (g_finalizerThread.joinable())
             g_finalizerThread.join();
         g_finalizerThread = std::thread(FinalizeRecorderCpuSide);
     } catch (...) {
-        // Fallback preserves ordering if thread creation fails.
+        // Preserve shutdown correctness if the OS cannot create another thread.
         FinalizeRecorderCpuSide();
     }
+}
+
+static void CloseCaptureOnGameThread() {
+    // Stop new Present work, but keep g_recording true so accepted TSDC drain
+    // callbacks can still submit their final frames to the writer queue.
+    g_acceptingFrames.store(false, std::memory_order_release);
+    ShutdownCaptureOnGameThread();
+    g_paused.store(false, std::memory_order_release);
+    StartRecorderFinalizer();
 }
 
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
@@ -554,8 +554,12 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, 
         (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr);
 
     if (stopRequested || failedOrStopped) {
-        g_finalizing.store(true, std::memory_order_release);
-        CloseCaptureOnGameThread();
+        if (failedOrStopped) {
+            g_finalizing.store(true, std::memory_order_release);
+            g_acceptingFrames.store(false, std::memory_order_release);
+        }
+        if (!g_captureClosed.load(std::memory_order_acquire))
+            CloseCaptureOnGameThread();
     } else if (g_recording.load(std::memory_order_acquire) &&
                g_acceptingFrames.load(std::memory_order_acquire) && !g_paused.load()) {
         CaptureWithTSDC(device);
@@ -838,7 +842,7 @@ static void WriterMain() {
                 g_queueCv.wait(lock, [] {
                     return !g_videoQueue.empty() || !g_audioQueue.empty() ||
                            !g_recording.load(std::memory_order_acquire) ||
-                           g_writerFailed.load(std::memory_order_acquire);
+                           g_writerFailed.load();
                 });
                 if (g_videoQueue.empty() && g_audioQueue.empty() &&
                     !g_recording.load(std::memory_order_acquire)) break;
@@ -1009,16 +1013,16 @@ static void StopRecorder() {
     if (!g_finalizing.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return;
 
-    // Stop accepting new frames immediately. TSDC's already accepted work is
-    // still allowed to submit until the next device-thread drain completes.
+    // Close the capture boundary immediately. TSDC callbacks remain permitted until
+    // ShutdownCaptureOnGameThread() has completed on the D3D9 owner thread.
     g_acceptingFrames.store(false, std::memory_order_release);
     g_stopRequested.store(true, std::memory_order_release);
     g_queueCv.notify_all();
 
-    // Lua/UI may call from a non-device thread. HookPresent performs the D3D9
-    // drain on the owner thread; the finalizer then handles CPU-side joins.
     if (onDeviceThread)
         CloseCaptureOnGameThread();
+    // Off-thread callers return promptly; HookPresent performs the D3D9/TSDC drain
+    // and launches the CPU-side finalizer on the next Present.
 }
 
 extern "C" __declspec(dllexport) int __cdecl Recorder_Start(int width, int height, int fps, int bitrate, int audio) {
