@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -143,6 +144,122 @@ static std::size_t g_frameBytes = 0;
 static constexpr std::size_t kFramePoolSize = 6;
 static constexpr std::size_t kVideoQueueCapacity = 3;
 static std::atomic<UINT> g_audioDropped{0};
+
+#ifdef VANTA_DIAGNOSTICS
+enum class SaveStage : int {
+    Idle, Initializing, Recording, StopRequested, CaptureDrainStarted,
+    CaptureClosed, AudioStopping, AudioStopped, WriterDraining,
+    FinalizeStarted, FinalizeFinished, Saved, Failed
+};
+static std::atomic<SaveStage> g_saveStage{SaveStage::Idle};
+static std::atomic<HRESULT> g_finalizeResult{S_OK};
+static std::atomic<HRESULT> g_writeResult{S_OK};
+static std::atomic<ULONGLONG> g_diagVideoSamples{0};
+static std::atomic<ULONGLONG> g_diagAudioSamples{0};
+static std::atomic<UINT> g_diagLegacyDropped{0};
+static std::wstring g_diagnosticsPath;
+static std::mutex g_diagnosticsMutex;
+
+static const char* SaveStageName(SaveStage stage) {
+    switch (stage) {
+    case SaveStage::Idle: return "Idle";
+    case SaveStage::Initializing: return "Initializing";
+    case SaveStage::Recording: return "Recording";
+    case SaveStage::StopRequested: return "StopRequested";
+    case SaveStage::CaptureDrainStarted: return "CaptureDrainStarted";
+    case SaveStage::CaptureClosed: return "CaptureClosed";
+    case SaveStage::AudioStopping: return "AudioStopping";
+    case SaveStage::AudioStopped: return "AudioStopped";
+    case SaveStage::WriterDraining: return "WriterDraining";
+    case SaveStage::FinalizeStarted: return "FinalizeStarted";
+    case SaveStage::FinalizeFinished: return "FinalizeFinished";
+    case SaveStage::Saved: return "Saved";
+    case SaveStage::Failed: return "Failed";
+    default: return "Unknown";
+    }
+}
+
+static void RecorderLog(const char* format, ...) {
+    if (g_diagnosticsPath.empty())
+        return;
+
+    std::lock_guard<std::mutex> lock(g_diagnosticsMutex);
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, g_diagnosticsPath.c_str(), L"ab") != 0 || !file)
+        return;
+
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    std::fprintf(file, "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [thread=%lu] ",
+        static_cast<unsigned>(time.wYear), static_cast<unsigned>(time.wMonth),
+        static_cast<unsigned>(time.wDay), static_cast<unsigned>(time.wHour),
+        static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond),
+        static_cast<unsigned>(time.wMilliseconds),
+        static_cast<unsigned long>(GetCurrentThreadId()));
+
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(file, format, args);
+    va_end(args);
+    std::fputs("\r\n", file);
+    std::fclose(file);
+}
+
+static void SetSaveStage(SaveStage stage, const char* message) {
+    g_saveStage.store(stage, std::memory_order_release);
+    RecorderLog("STAGE=%s: %s", SaveStageName(stage), message ? message : "");
+}
+
+static void RecorderLogQueueDepths(const char* label) {
+    std::size_t videoDepth = 0;
+    std::size_t audioDepth = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        videoDepth = g_videoQueue.size();
+        audioDepth = g_audioQueue.size();
+    }
+    RecorderLog("%s: video_queue=%zu audio_queue=%zu video_queued_counter=%u",
+        label, videoDepth, audioDepth, static_cast<unsigned>(g_videoQueued.load()));
+}
+
+static void RecorderLogSinkWriterStats(IMFSinkWriter* writer, DWORD stream, const char* label) {
+    if (!writer)
+        return;
+
+    MF_SINK_WRITER_STATISTICS stats{};
+    stats.cb = static_cast<DWORD>(sizeof(stats));
+    const HRESULT hr = writer->GetStatistics(stream, &stats);
+    if (FAILED(hr)) {
+        RecorderLog("%s GetStatistics failed: HRESULT=0x%08lX",
+            label, static_cast<unsigned long>(hr));
+        return;
+    }
+
+    RecorderLog(
+        "%s stats: received=%llu encoded=%llu processed=%llu queued_bytes=%lu "
+        "processed_bytes=%llu outstanding_requests=%lu last_received=%lld "
+        "last_encoded=%lld last_processed=%lld",
+        label,
+        static_cast<unsigned long long>(stats.qwNumSamplesReceived),
+        static_cast<unsigned long long>(stats.qwNumSamplesEncoded),
+        static_cast<unsigned long long>(stats.qwNumSamplesProcessed),
+        static_cast<unsigned long>(stats.dwByteCountQueued),
+        static_cast<unsigned long long>(stats.qwByteCountProcessed),
+        static_cast<unsigned long>(stats.dwNumOutstandingSinkSampleRequests),
+        static_cast<long long>(stats.llLastTimestampReceived),
+        static_cast<long long>(stats.llLastTimestampEncoded),
+        static_cast<long long>(stats.llLastTimestampProcessed));
+}
+#define VANTA_LOG(...) RecorderLog(__VA_ARGS__)
+#define VANTA_STAGE(stage, message) SetSaveStage(SaveStage::stage, message)
+#define VANTA_LOG_QUEUE(...) RecorderLogQueueDepths(__VA_ARGS__)
+#define VANTA_LOG_STATS(...) RecorderLogSinkWriterStats(__VA_ARGS__)
+#else
+#define VANTA_LOG(...) ((void)0)
+#define VANTA_STAGE(stage, message) ((void)0)
+#define VANTA_LOG_QUEUE(...) ((void)0)
+#define VANTA_LOG_STATS(...) ((void)0)
+#endif
 
 static HRESULT (WINAPI* g_originalPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
 static HRESULT (WINAPI* g_originalReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*) = nullptr;
@@ -374,6 +491,104 @@ static void LegacyHarvest() {
         if (PushVideo(std::move(packet))) ++g_writtenFrames;
     }
 }
+
+#ifdef VANTA_DIAGNOSTICS
+static void LegacyDrain(DWORD timeoutPerSlotMs) {
+    VANTA_LOG("Legacy ring drain started: pending=%u timeout_per_slot_ms=%lu",
+        static_cast<unsigned>(g_legacyPending), static_cast<unsigned long>(timeoutPerSlotMs));
+
+    while (g_legacyPending > 0) {
+        const UINT slotIndex = g_legacyRead;
+        LegacySlot& slot = g_legacySlots[slotIndex];
+        const ULONGLONG deadline = GetTickCount64() + timeoutPerSlotMs;
+        bool ready = true;
+        const char* failureReason = nullptr;
+
+        if (slot.query) {
+            for (;;) {
+                const HRESULT queryHr = slot.query->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+                if (queryHr == S_OK)
+                    break;
+                if (FAILED(queryHr)) {
+                    ready = false;
+                    failureReason = "event query failed";
+                    VANTA_LOG("Legacy slot %u query failed: HRESULT=0x%08lX",
+                        static_cast<unsigned>(slotIndex), static_cast<unsigned long>(queryHr));
+                    break;
+                }
+                if (GetTickCount64() >= deadline) {
+                    ready = false;
+                    failureReason = "event query timed out";
+                    break;
+                }
+                Sleep(0);
+            }
+        }
+
+        D3DLOCKED_RECT locked{};
+        HRESULT lockHr = S_FALSE;
+        if (ready) {
+            for (;;) {
+                lockHr = slot.system->LockRect(
+                    &locked, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
+                if (SUCCEEDED(lockHr))
+                    break;
+                if (lockHr != D3DERR_WASSTILLDRAWING) {
+                    ready = false;
+                    failureReason = "LockRect failed";
+                    break;
+                }
+                if (GetTickCount64() >= deadline) {
+                    ready = false;
+                    failureReason = "LockRect timed out";
+                    break;
+                }
+                Sleep(0);
+            }
+        }
+
+        auto advance = [&]() {
+            g_legacyRead = (g_legacyRead + 1u) % kLegacySlots;
+            --g_legacyPending;
+        };
+
+        if (!ready || FAILED(lockHr) || !locked.pBits) {
+            ++g_droppedFrames;
+            g_diagLegacyDropped.fetch_add(1, std::memory_order_relaxed);
+            VANTA_LOG("Legacy slot %u dropped during drain: %s",
+                static_cast<unsigned>(slotIndex), failureReason ? failureReason : "readback unavailable");
+            advance();
+            continue;
+        }
+
+        Packet packet{};
+        packet.kind = PacketKind::Video;
+        packet.time = slot.pts;
+        packet.duration = HNS_PER_SECOND / g_cfg.fps;
+        packet.bytes = AcquireFrameBuffer();
+        const std::size_t rowBytes = static_cast<std::size_t>(g_cfg.width) * 4u;
+        const BYTE* source = static_cast<const BYTE*>(locked.pBits);
+        for (UINT y = 0; y < g_cfg.height; ++y) {
+            std::memcpy(packet.bytes.data() + static_cast<std::size_t>(y) * rowBytes,
+                source + static_cast<std::size_t>(y) * locked.Pitch, rowBytes);
+        }
+        slot.system->UnlockRect();
+        advance();
+
+        if (PushVideo(std::move(packet))) {
+            ++g_writtenFrames;
+            VANTA_LOG("Legacy slot %u drained and queued", static_cast<unsigned>(slotIndex));
+        } else {
+            VANTA_LOG("Legacy slot %u read back but writer queue was full",
+                static_cast<unsigned>(slotIndex));
+        }
+    }
+
+    VANTA_LOG("Legacy ring drain finished: pending=%u dropped=%u",
+        static_cast<unsigned>(g_legacyPending), static_cast<unsigned>(g_diagLegacyDropped.load()));
+}
+#endif
+
 static void CaptureFrame(IDirect3DDevice9* device) {
     if (!g_recording.load(std::memory_order_acquire) ||
         !g_acceptingFrames.load(std::memory_order_acquire) ||
@@ -426,7 +641,13 @@ static UINT TicksToMicroseconds(std::uint64_t ticks) {
 static void ShutdownCaptureOnGameThread() {
     // Flush legacy readbacks that are already ready. TSDC has its own bounded
     // drain below because it owns multiple in-flight GPU event queries.
-    if (g_recording.load() && g_surfaceDevice) LegacyHarvest();
+    if (g_recording.load() && g_surfaceDevice) {
+#ifdef VANTA_DIAGNOSTICS
+        LegacyDrain(250);
+#else
+        LegacyHarvest();
+#endif
+    }
     if (g_tsdcActive.exchange(false)) {
         g_captureDrainMode.store(true, std::memory_order_release);
         const bool drained = g_tsdcCapture.Shutdown(2500);
@@ -441,6 +662,10 @@ static void ShutdownCaptureOnGameThread() {
         const std::uint64_t averageTicks = stats.stripesIssued
             ? stats.readbackCallTicks / stats.stripesIssued : 0;
         g_tsdcLastReadbackAvgUs.store(TicksToMicroseconds(averageTicks));
+        VANTA_LOG("TSDC shutdown: drained=%u submitted=%llu dropped=%llu",
+            drained ? 1u : 0u,
+            static_cast<unsigned long long>(stats.framesSubmitted),
+            static_cast<unsigned long long>(stats.framesDropped));
         if (!drained) {
             SetError("TSDC stop drain timed out; unfinished capture frames were dropped safely");
         }
@@ -505,21 +730,34 @@ static void CloseSyncEvents();
 static void FinalizeRecorderCpuSide() {
     // Capture/TSDC has already been drained and released on the D3D9 owner thread.
     // This thread only stops CPU-side producers and the Media Foundation writer.
+    VANTA_LOG("CPU finalizer started");
+    VANTA_STAGE(AudioStopping, "stopping WASAPI audio producer");
     g_audioStop.store(true, std::memory_order_release);
     g_queueCv.notify_all();
-    if (g_audioThread.joinable())
+    if (g_audioThread.joinable()) {
         g_audioThread.join();
+        VANTA_LOG("Audio thread joined");
+    }
+    VANTA_STAGE(AudioStopped, "audio producer stopped");
 
     // No producer can enqueue after audio exits and capture is closed.
     g_recording.store(false, std::memory_order_release);
     g_queueCv.notify_all();
-    if (g_writerThread.joinable())
+    VANTA_STAGE(WriterDraining, "waiting for Media Foundation writer thread");
+    VANTA_LOG_QUEUE("Before writer join");
+    if (g_writerThread.joinable()) {
         g_writerThread.join();
+        VANTA_LOG("Writer thread joined");
+    } else {
+        VANTA_LOG("Writer thread was not joinable");
+    }
+    VANTA_LOG_QUEUE("After writer join");
 
     CloseSyncEvents();
     g_stopRequested.store(false, std::memory_order_release);
     g_captureClosed.store(false, std::memory_order_release);
     g_finalizing.store(false, std::memory_order_release);
+    VANTA_LOG("CPU finalizer finished");
 }
 
 static void StartRecorderFinalizer() {
@@ -542,7 +780,9 @@ static void CloseCaptureOnGameThread() {
     // Stop new Present work, but keep g_recording true so accepted TSDC drain
     // callbacks can still submit their final frames to the writer queue.
     g_acceptingFrames.store(false, std::memory_order_release);
+    VANTA_STAGE(CaptureDrainStarted, "capture shutdown started on D3D9 owner thread");
     ShutdownCaptureOnGameThread();
+    VANTA_STAGE(CaptureClosed, "capture resources released on D3D9 owner thread");
     g_paused.store(false, std::memory_order_release);
     StartRecorderFinalizer();
 }
@@ -569,11 +809,21 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, 
     return g_originalPresent(device, source, target, window, dirty);
 }
 
+static void StopRecorder();
 static HRESULT WINAPI HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
     DWORD noThread = 0;
     g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
-    // All D3D9 resources are released on the thread that owns the device.
-    ShutdownCaptureOnGameThread();
+
+    // A Reset invalidates D3D9 resources. Stop the active session on the
+    // device-owning thread so the capture drain and encoder finalizer stay ordered.
+    if (g_recording.load(std::memory_order_acquire)) {
+        VANTA_LOG("D3D9 Reset detected during recording; requesting a safe stop");
+        StopRecorder();
+    } else {
+        ShutdownCaptureOnGameThread();
+        if (g_writerThread.joinable() || g_audioThread.joinable())
+            StartRecorderFinalizer();
+    }
     return g_originalReset(device, params);
 }
 static DWORD WINAPI InitializeD3DHook(void*) {
@@ -814,28 +1064,58 @@ static HRESULT MakeSample(const Packet& packet, IMFSample** sampleOut) {
 static void WriterMain() {
     // Keep encoding work from competing with the game's own threads.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    VANTA_LOG("Writer thread started");
     HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT hr = MFStartup(MF_VERSION);
     const bool mfStarted = SUCCEEDED(hr);
+    VANTA_LOG("CoInitializeEx=0x%08lX MFStartup=0x%08lX",
+        static_cast<unsigned long>(comResult), static_cast<unsigned long>(hr));
+
     ComPtr<IMFSinkWriter> sinkWriter;
     DWORD videoStream = 0, audioStream = 0;
     bool ready = SUCCEEDED(hr);
     if (ready) {
         ComPtr<IMFAttributes> attributes;
         hr = MFCreateAttributes(&attributes, 1);
-        if (SUCCEEDED(hr)) attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromURL(g_outputPath.c_str(), nullptr, attributes.Get(), &sinkWriter);
+#if defined(VANTA_DIAGNOSTICS)
+        if (SUCCEEDED(hr))
+            hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
+        VANTA_LOG("Diagnostics encoder mode: hardware Media Foundation transforms disabled");
+#else
+        if (SUCCEEDED(hr))
+            hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+#endif
+        if (SUCCEEDED(hr))
+            hr = MFCreateSinkWriterFromURL(g_outputPath.c_str(), nullptr, attributes.Get(), &sinkWriter);
+        VANTA_LOG("MFCreateSinkWriterFromURL=0x%08lX", static_cast<unsigned long>(hr));
         if (SUCCEEDED(hr)) hr = CreateVideoTypes(sinkWriter.Get(), videoStream);
-        if (SUCCEEDED(hr) && g_cfg.audio) hr = CreateAudioTypes(sinkWriter.Get(), audioStream);
+        VANTA_LOG("CreateVideoTypes=0x%08lX stream=%lu",
+            static_cast<unsigned long>(hr), static_cast<unsigned long>(videoStream));
+        if (SUCCEEDED(hr) && g_cfg.audio) {
+            hr = CreateAudioTypes(sinkWriter.Get(), audioStream);
+            VANTA_LOG("CreateAudioTypes=0x%08lX stream=%lu",
+                static_cast<unsigned long>(hr), static_cast<unsigned long>(audioStream));
+        }
         if (SUCCEEDED(hr)) hr = sinkWriter->BeginWriting();
+        VANTA_LOG("BeginWriting=0x%08lX", static_cast<unsigned long>(hr));
         ready = SUCCEEDED(hr);
     }
+
     g_writerInitOk = ready;
-    if (!ready) SetError("Media Foundation could not initialize H.264/AAC MP4 encoding (HRESULT " + std::to_string(static_cast<unsigned long>(hr)) + ")");
+    if (!ready) {
+        VANTA_LOG("Writer initialization failed: HRESULT=0x%08lX", static_cast<unsigned long>(hr));
+        SetError("Media Foundation could not initialize H.264/AAC MP4 encoding (HRESULT " +
+            std::to_string(static_cast<unsigned long>(hr)) + ")");
+    }
     if (g_writerReadyEvent) SetEvent(g_writerReadyEvent);
     if (ready && g_writerGoEvent) WaitForSingleObject(g_writerGoEvent, INFINITE);
 
+    ULONGLONG videoSamplesWritten = 0;
+    ULONGLONG audioSamplesWritten = 0;
+    ULONGLONG totalSamplesWritten = 0;
+
     if (ready) {
+        VANTA_LOG("Writer entered packet loop");
         for (;;) {
             Packet packet{};
             bool havePacket = false;
@@ -859,9 +1139,7 @@ static void WriterMain() {
                 } else if (!g_videoQueue.empty()) {
                     packet = std::move(g_videoQueue.front()); g_videoQueue.pop_front(); --g_videoQueued;
                 }
-                havePacket = packet.kind == PacketKind::Video
-                    ? (!packet.bytes.empty() && packet.duration > 0)
-                    : (!packet.bytes.empty() && packet.duration > 0);
+                havePacket = !packet.bytes.empty() && packet.duration > 0;
             }
             g_queueCv.notify_all();
 
@@ -875,21 +1153,110 @@ static void WriterMain() {
                 const DWORD stream = packet.kind == PacketKind::Video ? videoStream : audioStream;
                 hr = sinkWriter->WriteSample(stream, sample.Get());
             }
+
             if (FAILED(hr)) {
-                SetError("Media Foundation failed while writing a sample (HRESULT " + std::to_string(static_cast<unsigned long>(hr)) + ")");
-                g_writerFailed = true;
-                g_recording = false;
-                g_audioStop = true;
+#ifdef VANTA_DIAGNOSTICS
+                g_writeResult.store(hr, std::memory_order_release);
+#endif
+                VANTA_LOG("WriteSample/MakeSample FAILED: kind=%s pts=%lld HRESULT=0x%08lX",
+                    packet.kind == PacketKind::Video ? "video" : "audio",
+                    static_cast<long long>(packet.time),
+                    static_cast<unsigned long>(hr));
+                SetError("Media Foundation failed while writing a sample (HRESULT " +
+                    std::to_string(static_cast<unsigned long>(hr)) + ")");
+                g_writerFailed.store(true, std::memory_order_release);
+                g_acceptingFrames.store(false, std::memory_order_release);
+                g_recording.store(false, std::memory_order_release);
+                g_audioStop.store(true, std::memory_order_release);
+                g_stopRequested.store(true, std::memory_order_release);
                 g_queueCv.notify_all();
                 break;
             }
+
+            ++totalSamplesWritten;
+            if (packet.kind == PacketKind::Video) {
+                ++videoSamplesWritten;
+#ifdef VANTA_DIAGNOSTICS
+                g_diagVideoSamples.store(videoSamplesWritten, std::memory_order_relaxed);
+#endif
+            } else {
+                ++audioSamplesWritten;
+#ifdef VANTA_DIAGNOSTICS
+                g_diagAudioSamples.store(audioSamplesWritten, std::memory_order_relaxed);
+#endif
+            }
+            if ((totalSamplesWritten % 300u) == 0u) {
+                VANTA_LOG("Write progress: total=%llu video=%llu audio=%llu last_pts=%lld",
+                    static_cast<unsigned long long>(totalSamplesWritten),
+                    static_cast<unsigned long long>(videoSamplesWritten),
+                    static_cast<unsigned long long>(audioSamplesWritten),
+                    static_cast<long long>(packet.time));
+            }
         }
+
+        VANTA_LOG("Writer loop ended: total=%llu video=%llu audio=%llu writer_failed=%u",
+            static_cast<unsigned long long>(totalSamplesWritten),
+            static_cast<unsigned long long>(videoSamplesWritten),
+            static_cast<unsigned long long>(audioSamplesWritten),
+            g_writerFailed.load() ? 1u : 0u);
+        VANTA_LOG_QUEUE("Writer queue at end of packet loop");
+        VANTA_LOG_STATS(sinkWriter.Get(), videoStream, "Video stream before Finalize");
+        if (g_cfg.audio)
+            VANTA_LOG_STATS(sinkWriter.Get(), audioStream, "Audio stream before Finalize");
+
+        VANTA_STAGE(FinalizeStarted, "calling IMFSinkWriter::Finalize");
+        const ULONGLONG finalizeStarted = GetTickCount64();
+        VANTA_LOG("Media Foundation Finalize started");
         HRESULT finishResult = sinkWriter->Finalize();
-        if (FAILED(finishResult)) SetError("MP4 finalization failed (HRESULT " + std::to_string(static_cast<unsigned long>(finishResult)) + ")");
+        const ULONGLONG finalizeElapsed = GetTickCount64() - finalizeStarted;
+#ifdef VANTA_DIAGNOSTICS
+        g_finalizeResult.store(finishResult, std::memory_order_release);
+#endif
+        VANTA_LOG("Media Foundation Finalize returned: HRESULT=0x%08lX elapsed_ms=%llu",
+            static_cast<unsigned long>(finishResult),
+            static_cast<unsigned long long>(finalizeElapsed));
+
+        if (SUCCEEDED(finishResult)) {
+            VANTA_STAGE(FinalizeFinished, "Media Foundation Finalize returned success");
+            VANTA_LOG_STATS(sinkWriter.Get(), videoStream, "Video stream after Finalize");
+            if (g_cfg.audio)
+                VANTA_LOG_STATS(sinkWriter.Get(), audioStream, "Audio stream after Finalize");
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA fileInfo{};
+        if (GetFileAttributesExW(g_outputPath.c_str(), GetFileExInfoStandard, &fileInfo)) {
+            const ULONGLONG fileSize =
+                (static_cast<ULONGLONG>(fileInfo.nFileSizeHigh) << 32) |
+                static_cast<ULONGLONG>(fileInfo.nFileSizeLow);
+            VANTA_LOG("MP4 file after Finalize: size_bytes=%llu",
+                static_cast<unsigned long long>(fileSize));
+        } else {
+            VANTA_LOG("MP4 file not readable after Finalize: GetLastError=%lu",
+                static_cast<unsigned long>(GetLastError()));
+        }
+
+        if (FAILED(finishResult)) {
+            VANTA_STAGE(Failed, "Media Foundation Finalize returned failure");
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                "MP4 Finalize failed: HRESULT 0x%08lX",
+                static_cast<unsigned long>(finishResult));
+            SetError(message);
+        } else if (g_writerFailed.load(std::memory_order_acquire)) {
+            VANTA_STAGE(Failed, "Finalize returned, but an earlier sample write failed");
+        } else {
+            VANTA_STAGE(Saved, "Finalize succeeded and no WriteSample failure was recorded");
+        }
+    } else {
+        VANTA_STAGE(Failed, "writer was not initialized; no MP4 finalization was attempted");
     }
+
     sinkWriter.Reset();
     if (mfStarted) MFShutdown();
     if (SUCCEEDED(comResult)) CoUninitialize();
+    VANTA_LOG("Writer thread exiting: video_samples=%llu audio_samples=%llu",
+        static_cast<unsigned long long>(videoSamplesWritten),
+        static_cast<unsigned long long>(audioSamplesWritten));
 }
 static void CloseSyncEvents() {
     if (g_audioReadyEvent) { CloseHandle(g_audioReadyEvent); g_audioReadyEvent = nullptr; }
@@ -898,6 +1265,8 @@ static void CloseSyncEvents() {
     if (g_writerGoEvent) { CloseHandle(g_writerGoEvent); g_writerGoEvent = nullptr; }
 }
 static void FailedStartCleanup() {
+    VANTA_LOG("FailedStartCleanup entered");
+    VANTA_STAGE(Failed, "recording start failed; cleaning up worker threads");
     g_acceptingFrames.store(false, std::memory_order_release);
     g_finalizing.store(false, std::memory_order_release);
     g_captureClosed.store(false, std::memory_order_release);
@@ -974,6 +1343,22 @@ static bool StartRecorder(const Config& requested) {
         << std::setw(2) << st.wHour << std::setw(2) << st.wMinute << std::setw(2) << st.wSecond << L".mp4";
     g_outputPath = g_gameDirectory + L"Recordings\\" + filename.str();
     CreateDirectoryW((g_gameDirectory + L"Recordings").c_str(), nullptr);
+#ifdef VANTA_DIAGNOSTICS
+    g_diagnosticsPath = g_outputPath;
+    const std::size_t extension = g_diagnosticsPath.find_last_of(L'.');
+    if (extension != std::wstring::npos)
+        g_diagnosticsPath.resize(extension);
+    g_diagnosticsPath += L".diagnostics.log";
+    g_saveStage.store(SaveStage::Initializing, std::memory_order_release);
+    g_finalizeResult.store(S_OK, std::memory_order_release);
+    g_writeResult.store(S_OK, std::memory_order_release);
+    g_diagVideoSamples.store(0, std::memory_order_relaxed);
+    g_diagAudioSamples.store(0, std::memory_order_relaxed);
+    g_diagLegacyDropped.store(0, std::memory_order_relaxed);
+    RecorderLog("Session initialized: %ux%u fps=%u bitrate_kbps=%u audio=%u TSDC_requested=%u",
+        g_cfg.width, g_cfg.height, g_cfg.fps, g_cfg.bitrate,
+        g_cfg.audio ? 1u : 0u, g_useTSDC.load() ? 1u : 0u);
+#endif
 
     g_writerReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_writerGoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1000,6 +1385,7 @@ static bool StartRecorder(const Config& requested) {
     g_pauseAccumHns = 0;
     g_recording.store(true, std::memory_order_release);
     g_acceptingFrames.store(true, std::memory_order_release);
+    VANTA_STAGE(Recording, "recording started");
     if (g_writerGoEvent) SetEvent(g_writerGoEvent);
     if (g_audioGoEvent) SetEvent(g_audioGoEvent);
     return true;
@@ -1014,6 +1400,9 @@ static void StopRecorder() {
     bool expected = false;
     if (!g_finalizing.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return;
+
+    VANTA_STAGE(StopRequested, "Stop request accepted");
+    VANTA_LOG_QUEUE("Stop requested");
 
     // Close the capture boundary immediately. TSDC callbacks remain permitted until
     // ShutdownCaptureOnGameThread() has completed on the D3D9 owner thread.

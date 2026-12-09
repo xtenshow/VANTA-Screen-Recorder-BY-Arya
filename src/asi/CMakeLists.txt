@@ -12,8 +12,13 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(minhook)
 
+option(VANTA_DIAGNOSTICS "Enable verbose recorder diagnostics and software-only MF encoding" OFF)
+
 add_library(SA-MP-Recorder SHARED recorder.cpp tsdc_capture.cpp)
 target_compile_features(SA-MP-Recorder PRIVATE cxx_std_17)
+if(VANTA_DIAGNOSTICS)
+    target_compile_definitions(SA-MP-Recorder PRIVATE VANTA_DIAGNOSTICS=1)
+endif()
 target_compile_definitions(SA-MP-Recorder PRIVATE _WIN32_WINNT=0x0601)
 target_link_libraries(SA-MP-Recorder PRIVATE minhook d3d9 mfplat mfreadwrite mfuuid ole32 uuid avrt)
 set_target_properties(SA-MP-Recorder PROPERTIES

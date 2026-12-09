@@ -1,0 +1,125 @@
+name: Build VANTA Diagnostics (Win32)
+
+on:
+  push:
+    branches:
+      - "debug/**"
+    paths:
+      - "src/asi/**"
+      - "src/moonloader/**"
+      - "docs/DIAGNOSTICS_FA.md"
+      - ".github/workflows/build-diagnostics.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vanta-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-diagnostics:
+    name: Build diagnostic ASI, package and publish
+    runs-on: windows-2022
+    steps:
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@v4
+
+      - name: Configure Win32 Diagnostics
+        run: cmake -S src/asi -B build/win32-diagnostics -G "Visual Studio 17 2022" -A Win32 -DVANTA_DIAGNOSTICS=ON
+
+      - name: Build diagnostic ASI
+        run: cmake --build build/win32-diagnostics --config Release --parallel
+
+      - name: Verify and package diagnostic files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asi = Get-ChildItem -Path 'build/win32-diagnostics' -Filter 'SA-MP-Recorder.asi' -Recurse -File | Select-Object -First 1
+          if (-not $asi) { throw 'Diagnostic SA-MP-Recorder.asi was not produced.' }
+
+          $bytes = [System.IO.File]::ReadAllBytes($asi.FullName)
+          if ($bytes.Length -lt 256) { throw 'The diagnostic ASI output is unexpectedly small.' }
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) { throw 'Invalid PE header.' }
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x014c) { throw ('Expected x86 PE (0x014c), got 0x{0:X4}.' -f $machine) }
+
+          $dist = Join-Path $PWD 'dist'
+          $pkg = Join-Path $dist 'diagnostics'
+          New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'moonloader') | Out-Null
+          Copy-Item $asi.FullName (Join-Path $pkg 'SA-MP-Recorder.asi')
+          Copy-Item 'src/moonloader/SA-MP-Recorder.lua' (Join-Path $pkg 'moonloader/SA-MP-Recorder.lua')
+          Copy-Item 'docs/DIAGNOSTICS_FA.md' (Join-Path $pkg 'DIAGNOSTICS_FA.md')
+          Copy-Item 'docs/INSTALLATION.md' (Join-Path $pkg 'INSTALLATION.md')
+          Copy-Item 'THIRD_PARTY_NOTICES.md' (Join-Path $pkg 'THIRD_PARTY_NOTICES.md')
+
+          @'
+          VANTA DIAGNOSTICS — Win32 / x86
+
+          This is a diagnostic build, not the normal preview build.
+          Hardware Media Foundation transforms are disabled in this build.
+          CPU usage may be higher while recording.
+
+          Install SA-MP-Recorder.asi beside gta_sa.exe and the Lua script
+          in the moonloader folder. Start GTA SA/SA-MP and use /record.
+
+          The per-session diagnostics log is written beside the MP4 in
+          the Recordings folder with the suffix .diagnostics.log.
+          Read DIAGNOSTICS_FA.md before testing.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $pkg 'README-DIAGNOSTICS.txt')
+
+          Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath (Join-Path $dist 'VANTA-SA-MP-Diagnostics.zip') -Force
+
+          $sourceZip = Join-Path $dist 'VANTA-Diagnostics-Source.zip'
+          git archive --format=zip "--output=$sourceZip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the diagnostic source archive.' }
+
+          $shaLines = @()
+          foreach ($file in @('VANTA-SA-MP-Diagnostics.zip', 'VANTA-Diagnostics-Source.zip')) {
+            $path = Join-Path $dist $file
+            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+            $shaLines += "$hash  $file"
+          }
+          $shaLines | Set-Content -Encoding ASCII (Join-Path $dist 'SHA256SUMS.txt')
+
+          @(
+            'VANTA Screen Recorder — diagnostics build metadata'
+            "Source commit: $env:GITHUB_SHA"
+            "Workflow run: $env:GITHUB_RUN_ID"
+            "Run number: $env:GITHUB_RUN_NUMBER"
+            'Target: Windows Win32 / x86'
+            'Build mode: Release + VANTA_DIAGNOSTICS=ON'
+            'Hardware MF transforms: disabled'
+            "Built at (UTC): $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))"
+            "ASI SHA-256: $((Get-FileHash -Algorithm SHA256 $asi.FullName).Hash.ToLowerInvariant())"
+          ) | Set-Content -Encoding UTF8 (Join-Path $dist 'BUILD-INFO.txt')
+
+      - name: Upload diagnostic workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VANTA-Diagnostics-Win32-${{ github.run_number }}
+          path: |
+            dist/VANTA-SA-MP-Diagnostics.zip
+            dist/VANTA-Diagnostics-Source.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish diagnostic prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-debug.${{ github.run_number }}
+          name: VANTA v1.0.0 Diagnostics ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          draft: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/VANTA-SA-MP-Diagnostics.zip
+            dist/VANTA-Diagnostics-Source.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
