@@ -24,11 +24,19 @@ A dedicated writer thread consumes timestamped video and audio packets and write
 
 The frame pool and queues are bounded. The writer thread is assigned below-normal priority so it is less likely to compete aggressively with the game.
 
+## Timeline
+
+Both streams share one media timeline derived from the game's performance counter, with paused time removed. Video samples carry the real gap to the next frame as their duration (capped at 2 s) rather than a fixed `1/fps`; dropped frames therefore stretch the previous frame instead of shortening the track. Audio is refused while it is more than 250 ms ahead of the newest video sample, so the sink writer's interleave backlog stays bounded however long the recording runs. Both streams are forced monotonic.
+
 ## Stop and device reset
 
-The TSDC shutdown path drains snapshots that were already accepted before stopping the worker. GPU queries are polled with a finite timeout; any unfinished work after the timeout can be dropped so shutdown can continue and the MP4 writer can finalize. D3D9 resources are released on the device-owning thread.
+Stop closes the capture boundary first, then drains and releases D3D9 resources on the device-owning thread, then hands CPU-side teardown to a finalizer thread:
 
-This is a bounded shutdown path: it aims to avoid an indefinite wait, but a timeout can mean the final video is missing an unfinished frame.
+- the audio producer is stopped and signalled within 6 s;
+- the writer drains both queues (including one held sample per stream) and finalizes within 20 s;
+- if either wait expires, the wedged thread and its handles are left alone, the error is reported in chat, and recording is refused until the game restarts.
+
+D3D9 resource release and the TSDC drain stay on the device-owning thread. A lost device closes the session instead of retrying, and no C++ exception is allowed to cross the Present or Reset hook.
 
 ## Lua interface
 

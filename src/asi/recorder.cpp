@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -106,7 +107,7 @@ static std::wstring g_outputPath;
 // Legacy/compatibility capture: a small ring of readback slots. A slot is filled
 // (StretchRect + GetRenderTargetData + event query) on one Present and only
 // locked on a later Present once the GPU has finished, so LockRect never has to wait.
-static constexpr UINT kLegacySlots = 3;
+static constexpr UINT kLegacySlots = 5;
 struct LegacySlot {
     IDirect3DSurface9* render = nullptr;
     IDirect3DSurface9* system = nullptr;
@@ -118,6 +119,7 @@ static UINT g_legacyWrite = 0;
 static UINT g_legacyRead = 0;
 static UINT g_legacyPending = 0;
 static IDirect3DDevice9* g_surfaceDevice = nullptr;
+static bool g_captureFormatLogged = false;
 static std::atomic<bool> g_useTSDC{false};          // TSDC is opt-in (experimental)
 static std::atomic<std::uint64_t> g_legacyNotReady{0};
 static std::atomic<std::uint64_t> g_legacyRingFull{0};
@@ -141,15 +143,104 @@ static std::vector<BYTE> g_lastFrame;
 static std::vector<std::vector<BYTE>> g_framePool;
 static std::size_t g_frameBytes = 0;
 static constexpr std::size_t kFramePoolSize = 6;
-static constexpr std::size_t kVideoQueueCapacity = 3;
+static constexpr std::size_t kVideoQueueCapacity = 4;
 static std::atomic<UINT> g_audioDropped{0};
+// v1.1: timeline, memory and diagnostics state.
+static std::atomic<bool> g_useNV12{true};            // feed the encoder NV12 when it accepts it
+static std::atomic<bool> g_writerNV12{false};        // which input type the writer actually negotiated
+static std::atomic<bool> g_deviceLost{false};        // a D3DERR_DEVICELOST stopped this session
+static std::atomic<bool> g_finalizeAbandoned{false}; // a wedged writer was left behind on purpose
+static std::atomic<UINT> g_audioAheadDrops{0};       // audio dropped to keep A/V interleave bounded
+static std::atomic<UINT> g_outOfOrderDrops{0};       // samples refused because time went backwards
+static std::atomic<UINT> g_convertDrops{0};          // frames lost to a failed conversion/allocation
+static std::atomic<UINT> g_writerQueueDepth{0};
+static std::atomic<LONGLONG> g_writerLagHns{0};
+static std::atomic<UINT> g_backBufferWidth{0};       // last real swap-chain size seen by the hook
+static std::atomic<UINT> g_backBufferHeight{0};
+static HANDLE g_audioDoneEvent = nullptr;
+static HANDLE g_writerDoneEvent = nullptr;
+static std::atomic<bool> g_finalizerRunning{false};
+static LONGLONG g_lastLogHns = 0;   // game thread: last periodic log line
 
 static HRESULT (WINAPI* g_originalPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
 static HRESULT (WINAPI* g_originalReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*) = nullptr;
 
+// ---------------------------------------------------------------------------
+// Session log. A Windows-only crash we cannot reproduce here has to leave a
+// trail: every 10 s, and at each shutdown step, one line goes to
+// <game>\\Recordings\\vanta.log. Available virtual memory is logged with every
+// sample so a memory-exhaustion pattern is distinguishable from a timeline one.
+// ---------------------------------------------------------------------------
+static std::mutex g_logMutex;
+static std::wstring g_logPath;
+static std::atomic<bool> g_logging{true};
+static std::atomic<UINT> g_logLines{0};
+static constexpr UINT kLogMaxBytes = 2u * 1024u * 1024u;
+static const std::size_t kErrorRingSize = 32;
+static std::string g_errorRing[kErrorRingSize];
+static std::size_t g_errorRingCount = 0;
+static std::size_t g_errorRingNext = 0;
+
+static void LogRaw(const char* line) {
+    if (!g_logging.load(std::memory_order_relaxed) || g_logPath.empty() || !line) return;
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (GetFileAttributesW(g_logPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (GetFileAttributesExW(g_logPath.c_str(), GetFileExInfoStandard, &data) &&
+            data.nFileSizeLow > kLogMaxBytes) {
+            DeleteFileW(g_logPath.c_str());  // one rotation per session is enough
+        }
+    }
+    HANDLE file = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char stamped[1200];
+    const int prefix = std::snprintf(stamped, sizeof(stamped), "%04u-%02u-%02u %02u:%02u:%02u.%03u ",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    if (prefix > 0 && prefix < static_cast<int>(sizeof(stamped))) {
+        const std::size_t room = sizeof(stamped) - static_cast<std::size_t>(prefix) - 2;
+        std::snprintf(stamped + prefix, room, "%s\n", line);
+    }
+    DWORD written = 0;
+    WriteFile(file, stamped, static_cast<DWORD>(strlen(stamped)), &written, nullptr);
+    CloseHandle(file);
+    g_logLines.fetch_add(1, std::memory_order_relaxed);
+}
+static void Logf(const char* format, ...) {
+    if (!g_logging.load(std::memory_order_relaxed)) return;
+    char buffer[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    LogRaw(buffer);
+}
+static void LogMemory(const char* tag) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        Logf("%s mem avail_virtual=%llu MB avail_phys=%llu MB", tag,
+            static_cast<unsigned long long>(status.ullAvailVirtual / (1024ull * 1024ull)),
+            static_cast<unsigned long long>(status.ullAvailPhys / (1024ull * 1024ull)));
+    }
+}
+static void LogErrorRing(const std::string& value) {
+    g_errorRing[g_errorRingNext] = value;
+    g_errorRingNext = (g_errorRingNext + 1) % kErrorRingSize;
+    if (g_errorRingCount < kErrorRingSize) ++g_errorRingCount;
+}
+
 static void SetError(const std::string& value) {
-    std::lock_guard<std::mutex> lock(g_errorMutex);
-    g_lastError = value;
+    {
+        std::lock_guard<std::mutex> lock(g_errorMutex);
+        if (g_lastError == value) return;   // do not spam the log with a repeated error
+        g_lastError = value;
+        LogErrorRing(value);
+    }
+    Logf("ERROR %s", value.c_str());
 }
 static std::string GetError() {
     std::lock_guard<std::mutex> lock(g_errorMutex);
@@ -189,12 +280,31 @@ static void ReleaseCaptureSurfaces() {
 static bool EnsureCaptureSurfaces(IDirect3DDevice9* device) {
     if (g_legacySlots[0].render && g_legacySlots[0].system && g_surfaceDevice == device) return true;
     ReleaseCaptureSurfaces();
+
+    // Capture in the backbuffer's own format. GTA:SA / SA-MP present X8R8G8B8, and
+    // D3D9 refuses a filtered StretchRect between different formats, which made
+    // every frame fail on drivers that enforce it while the game still paid for
+    // the calls. A8R8G8B8 is kept only as a fallback.
+    D3DFORMAT format = D3DFMT_A8R8G8B8;
+    IDirect3DSurface9* backBuffer = nullptr;
+    if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer) {
+        D3DSURFACE_DESC desc{};
+        if (SUCCEEDED(backBuffer->GetDesc(&desc)) &&
+            (desc.Format == D3DFMT_X8R8G8B8 || desc.Format == D3DFMT_A8R8G8B8))
+            format = desc.Format;
+        backBuffer->Release();
+    }
+    if (!g_captureFormatLogged && format != D3DFMT_A8R8G8B8) {
+        g_captureFormatLogged = true;
+        Logf("capture surfaces use backbuffer format %u", static_cast<unsigned>(format));
+    }
+
     for (UINT i = 0; i < kLegacySlots; ++i) {
         LegacySlot& slot = g_legacySlots[i];
-        HRESULT hr = device->CreateRenderTarget(g_cfg.width, g_cfg.height, D3DFMT_A8R8G8B8,
+        HRESULT hr = device->CreateRenderTarget(g_cfg.width, g_cfg.height, format,
             D3DMULTISAMPLE_NONE, 0, FALSE, &slot.render, nullptr);
         if (FAILED(hr)) { ReleaseCaptureSurfaces(); SetError("Direct3D could not create the capture render target"); return false; }
-        hr = device->CreateOffscreenPlainSurface(g_cfg.width, g_cfg.height, D3DFMT_A8R8G8B8,
+        hr = device->CreateOffscreenPlainSurface(g_cfg.width, g_cfg.height, format,
             D3DPOOL_SYSTEMMEM, &slot.system, nullptr);
         if (FAILED(hr)) { ReleaseCaptureSurfaces(); SetError("Direct3D could not create the system-memory capture surface"); return false; }
         // Optional: without an event query we still avoid blocking via D3DLOCK_DONOTWAIT.
@@ -243,7 +353,6 @@ static bool __stdcall SubmitTSDCFrame(void*, const std::uint8_t* bgra,
         packet.bytes.assign(bgra, bgra + bytes);
         g_videoQueue.emplace_back(std::move(packet));
         ++g_videoQueued;
-        ++g_writtenFrames;
         g_queueCv.notify_one();
         return true;
     } catch (...) {
@@ -304,7 +413,6 @@ static bool __stdcall SubmitTSDCFrameSwap(void*, std::vector<std::uint8_t>& fram
         g_framePool.pop_back();
         g_videoQueue.emplace_back(std::move(packet));
         ++g_videoQueued;
-        ++g_writtenFrames;
         g_queueCv.notify_one();
         return true;
     } catch (...) {
@@ -340,8 +448,10 @@ static std::vector<BYTE> AcquireFrameBuffer() {
     return buffer;
 }
 // Harvest finished readbacks in capture order. Never waits for the GPU.
+// Every slot that is ready is drained here: capping it at two per Present made
+// the ring fill up and drop frames whenever the GPU was one frame behind.
 static void LegacyHarvest() {
-    for (UINT harvested = 0; harvested < 2 && g_legacyPending > 0; ) {
+    while (g_legacyPending > 0) {
         LegacySlot& slot = g_legacySlots[g_legacyRead];
         auto advance = [&]() {
             g_legacyRead = (g_legacyRead + 1u) % kLegacySlots;
@@ -352,28 +462,91 @@ static void LegacyHarvest() {
             if (queryHr == S_FALSE) { g_legacyNotReady.fetch_add(1, std::memory_order_relaxed); return; }
             if (FAILED(queryHr)) { ++g_droppedFrames; advance(); continue; }
         }
+        const size_t rowBytes = static_cast<size_t>(g_cfg.width) * 4u;
+        Packet packet{};
+        packet.kind = PacketKind::Video;
+        packet.time = slot.pts;
+        packet.duration = HNS_PER_SECOND / g_cfg.fps;
+        // Take the buffer before locking: an allocation failure must not leave
+        // the surface locked. A standard allocation is the only step here that
+        // can throw, and a throw out of the Present hook would kill the game.
+        try {
+            packet.bytes = AcquireFrameBuffer();
+        } catch (...) {
+            g_convertDrops.fetch_add(1, std::memory_order_relaxed);
+            ++g_droppedFrames;
+            advance();
+            continue;
+        }
+        if (packet.bytes.size() < rowBytes * static_cast<size_t>(g_cfg.height)) {
+            g_convertDrops.fetch_add(1, std::memory_order_relaxed);
+            ++g_droppedFrames;
+            advance();
+            continue;
+        }
+
         D3DLOCKED_RECT locked{};
         const HRESULT lockHr = slot.system->LockRect(&locked, nullptr, D3DLOCK_READONLY | D3DLOCK_DONOTWAIT);
         if (lockHr == D3DERR_WASSTILLDRAWING) { g_legacyNotReady.fetch_add(1, std::memory_order_relaxed); return; }
         if (FAILED(lockHr) || !locked.pBits) { ++g_droppedFrames; advance(); continue; }
 
-        Packet packet{};
-        packet.kind = PacketKind::Video;
-        packet.time = slot.pts;
-        packet.duration = HNS_PER_SECOND / g_cfg.fps;
-        packet.bytes = AcquireFrameBuffer();
-        const size_t rowBytes = static_cast<size_t>(g_cfg.width) * 4;
         const BYTE* source = static_cast<const BYTE*>(locked.pBits);
-        for (UINT y = 0; y < g_cfg.height; ++y) {
-            memcpy(packet.bytes.data() + static_cast<size_t>(y) * rowBytes,
-                source + static_cast<size_t>(y) * locked.Pitch, rowBytes);
+        if (locked.Pitch == static_cast<INT>(rowBytes)) {
+            memcpy(packet.bytes.data(), source, rowBytes * static_cast<size_t>(g_cfg.height));
+        } else {
+            for (UINT y = 0; y < g_cfg.height; ++y) {
+                memcpy(packet.bytes.data() + static_cast<size_t>(y) * rowBytes,
+                    source + static_cast<size_t>(y) * locked.Pitch, rowBytes);
+            }
         }
         slot.system->UnlockRect();
         advance();
-        ++harvested;
-        if (PushVideo(std::move(packet))) ++g_writtenFrames;
+        try {
+            PushVideo(std::move(packet));
+        } catch (...) {
+            g_convertDrops.fetch_add(1, std::memory_order_relaxed);
+            ++g_droppedFrames;
+        }
     }
 }
+static void CloseCaptureOnGameThread();
+static std::atomic<bool> g_stretchErrorLogged{false};
+
+// One line every 10 s while recording. The written/dropped counters, writer lag
+// and free virtual memory together separate a memory problem from a timeline one.
+static void LogSessionTick() {
+    if (!g_logging.load(std::memory_order_relaxed)) return;
+    const LONGLONG now = QpcHns();
+    if (g_lastLogHns == 0) { g_lastLogHns = now; return; }
+    if (now - g_lastLogHns < 10 * HNS_PER_SECOND) return;
+    g_lastLogHns = now;
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    unsigned long long freeMb = 0;
+    if (GlobalMemoryStatusEx(&status))
+        freeMb = static_cast<unsigned long long>(status.ullAvailVirtual / (1024ull * 1024ull));
+    Logf("t=%lld ms written=%u dropped=%u audio_drop=%u ahead=%u order=%u conv=%u q=%u lag_ms=%lld free_mb=%llu",
+        static_cast<long long>((now - g_startQpcHns - g_pauseAccumHns) / 10000),
+        g_writtenFrames.load(), g_droppedFrames.load(), g_audioDropped.load(),
+        g_audioAheadDrops.load(), g_outOfOrderDrops.load(), g_convertDrops.load(),
+        g_writerQueueDepth.load(),
+        static_cast<long long>(g_writerLagHns.load() / 10000), freeMb);
+}
+
+// A lost device cannot be presented or read back. Close the session cleanly on
+// the game thread so the clip is finalized instead of the hook spamming failures
+// until the game dies.
+static void RequestDeviceLostStop() {
+    if (g_deviceLost.exchange(true)) return;
+    Logf("D3DERR_DEVICELOST during capture; closing the recording");
+    SetError("Direct3D device was lost; the recording was stopped and saved");
+    g_acceptingFrames.store(false, std::memory_order_release);
+    g_stopRequested.store(true, std::memory_order_release);
+    g_queueCv.notify_all();
+    if (!g_captureClosed.load(std::memory_order_acquire))
+        CloseCaptureOnGameThread();
+}
+
 static void CaptureFrame(IDirect3DDevice9* device) {
     if (!g_recording.load(std::memory_order_acquire) ||
         !g_acceptingFrames.load(std::memory_order_acquire) ||
@@ -401,11 +574,37 @@ static void CaptureFrame(IDirect3DDevice9* device) {
 
     LegacySlot& slot = g_legacySlots[g_legacyWrite];
     IDirect3DSurface9* backBuffer = nullptr;
-    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer))) return;
-    HRESULT hr = device->StretchRect(backBuffer, nullptr, slot.render, nullptr, D3DTEXF_LINEAR);
+    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) || !backBuffer) return;
+    D3DSURFACE_DESC desc{};
+    const bool haveDesc = SUCCEEDED(backBuffer->GetDesc(&desc));
+    if (haveDesc) {
+        g_backBufferWidth.store(desc.Width, std::memory_order_relaxed);
+        g_backBufferHeight.store(desc.Height, std::memory_order_relaxed);
+    }
+    // Filtering is only legal at 1:1 in some driver/format combinations, so a
+    // scaled snapshot walks LINEAR -> POINT -> NONE instead of failing outright.
+    const bool sameSize = haveDesc && desc.Width == g_cfg.width && desc.Height == g_cfg.height;
+    HRESULT hr = device->StretchRect(backBuffer, nullptr, slot.render, nullptr,
+        sameSize ? D3DTEXF_NONE : D3DTEXF_LINEAR);
+    if (FAILED(hr) && !sameSize)
+        hr = device->StretchRect(backBuffer, nullptr, slot.render, nullptr, D3DTEXF_POINT);
+    if (FAILED(hr) && !sameSize)
+        hr = device->StretchRect(backBuffer, nullptr, slot.render, nullptr, D3DTEXF_NONE);
     backBuffer->Release();
-    if (FAILED(hr)) return;
+    if (hr == D3DERR_DEVICELOST) { RequestDeviceLostStop(); return; }
+    if (FAILED(hr)) {
+        if (!g_stretchErrorLogged) {
+            g_stretchErrorLogged = true;
+            char text[160];
+            std::snprintf(text, sizeof(text), "capture StretchRect failed (hr 0x%08X); frames are being dropped",
+                static_cast<unsigned>(hr));
+            SetError(text);
+        }
+        ++g_droppedFrames;
+        return;
+    }
     hr = device->GetRenderTargetData(slot.render, slot.system);
+    if (hr == D3DERR_DEVICELOST) { RequestDeviceLostStop(); return; }
     if (FAILED(hr)) return;
     if (slot.query && FAILED(slot.query->Issue(D3DISSUE_END))) {
         // No fence for this transfer: stop using queries, rely on DONOTWAIT locking.
@@ -505,34 +704,72 @@ static void CloseSyncEvents();
 static void FinalizeRecorderCpuSide() {
     // Capture/TSDC has already been drained and released on the D3D9 owner thread.
     // This thread only stops CPU-side producers and the Media Foundation writer.
+    // Every wait here is bounded: a wedged encoder must not take the game with it.
+    LogMemory("finalize: begin");
     g_audioStop.store(true, std::memory_order_release);
     g_queueCv.notify_all();
-    if (g_audioThread.joinable())
-        g_audioThread.join();
+    bool audioJoined = true;
+    if (g_audioThread.joinable()) {
+        if (g_audioDoneEvent && WaitForSingleObject(g_audioDoneEvent, 6000) != WAIT_OBJECT_0) {
+            audioJoined = false;
+            Logf("finalize: audio producer did not stop within 6 s");
+        }
+        if (audioJoined) g_audioThread.join();
+    }
 
     // No producer can enqueue after audio exits and capture is closed.
     g_recording.store(false, std::memory_order_release);
     g_queueCv.notify_all();
-    if (g_writerThread.joinable())
-        g_writerThread.join();
+    Logf("finalize: producers stopped (written %u dropped %u)", g_writtenFrames.load(), g_droppedFrames.load());
 
-    CloseSyncEvents();
+    bool writerJoined = true;
+    if (g_writerThread.joinable()) {
+        if (g_writerDoneEvent && WaitForSingleObject(g_writerDoneEvent, 20000) != WAIT_OBJECT_0) {
+            writerJoined = false;
+            Logf("finalize: writer did not finish within 20 s");
+        }
+        if (writerJoined) g_writerThread.join();
+    }
+
+    if (!audioJoined || !writerJoined) {
+        // Leave the wedged thread and its handles alone: closing them would be a
+        // use-after-free on a live thread, and the game stays playable this way.
+        g_finalizeAbandoned.store(true, std::memory_order_release);
+        SetError("The MP4 writer did not finish in time; the file may be incomplete. "
+                 "See Recordings\\vanta.log and restart the game before recording again.");
+    } else {
+        CloseSyncEvents();
+        LogMemory("finalize: done");
+    }
     g_stopRequested.store(false, std::memory_order_release);
     g_captureClosed.store(false, std::memory_order_release);
     g_finalizing.store(false, std::memory_order_release);
+    Logf("finalize: flags cleared");
+    g_finalizerRunning.store(false, std::memory_order_release);
 }
 
 static void StartRecorderFinalizer() {
     bool expected = false;
     if (!g_captureClosed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return;
+    if (g_finalizeAbandoned.load(std::memory_order_acquire)) {
+        g_captureClosed.store(false, std::memory_order_release);
+        return;
+    }
 
     g_queueCv.notify_all();
     try {
-        if (g_finalizerThread.joinable())
+        if (g_finalizerThread.joinable()) {
+            // Joining a finalizer that is still running would block the game
+            // thread; a finished one joins instantly. Assigning over a joinable
+            // std::thread would terminate the process, so both are checked.
+            if (g_finalizerRunning.load(std::memory_order_acquire)) return;
             g_finalizerThread.join();
+        }
+        g_finalizerRunning.store(true, std::memory_order_release);
         g_finalizerThread = std::thread(FinalizeRecorderCpuSide);
     } catch (...) {
+        g_finalizerRunning.store(false, std::memory_order_release);
         // Preserve shutdown correctness if the OS cannot create another thread.
         FinalizeRecorderCpuSide();
     }
@@ -549,31 +786,59 @@ static void CloseCaptureOnGameThread() {
 
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
     HWND window, const RGNDATA* dirty) {
-    DWORD noThread = 0;
-    g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
-    const bool stopRequested = g_stopRequested.load(std::memory_order_acquire);
-    const bool failedOrStopped = !g_recording.load(std::memory_order_acquire) &&
-        (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr);
-
-    if (stopRequested || failedOrStopped) {
-        if (failedOrStopped) {
-            g_finalizing.store(true, std::memory_order_release);
-            g_acceptingFrames.store(false, std::memory_order_release);
+    try {
+        DWORD noThread = 0;
+        g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
+        // Learn the real swap-chain size once, before any recording starts, so a
+        // requested size larger than the game actually presents can be clamped.
+        if (g_backBufferWidth.load(std::memory_order_relaxed) == 0 && device) {
+            IDirect3DSurface9* backBuffer = nullptr;
+            if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) && backBuffer) {
+                D3DSURFACE_DESC desc{};
+                if (SUCCEEDED(backBuffer->GetDesc(&desc)) && desc.Width >= 320 && desc.Height >= 240) {
+                    g_backBufferWidth.store(desc.Width, std::memory_order_relaxed);
+                    g_backBufferHeight.store(desc.Height, std::memory_order_relaxed);
+                }
+                backBuffer->Release();
+            }
         }
-        if (!g_captureClosed.load(std::memory_order_acquire))
-            CloseCaptureOnGameThread();
-    } else if (g_recording.load(std::memory_order_acquire) &&
-               g_acceptingFrames.load(std::memory_order_acquire) && !g_paused.load()) {
-        CaptureWithTSDC(device);
+        const bool stopRequested = g_stopRequested.load(std::memory_order_acquire);
+        const bool failedOrStopped = !g_recording.load(std::memory_order_acquire) &&
+            (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr) &&
+            !g_finalizeAbandoned.load(std::memory_order_acquire);
+
+        if (stopRequested || failedOrStopped) {
+            if (failedOrStopped) {
+                g_finalizing.store(true, std::memory_order_release);
+                g_acceptingFrames.store(false, std::memory_order_release);
+            }
+            if (!g_captureClosed.load(std::memory_order_acquire))
+                CloseCaptureOnGameThread();
+        } else if (g_recording.load(std::memory_order_acquire) &&
+                   g_acceptingFrames.load(std::memory_order_acquire) && !g_paused.load()) {
+            CaptureWithTSDC(device);
+            LogSessionTick();
+        }
+    } catch (...) {
+        // A C++ exception must never cross the Present hook: the game would die.
+        g_convertDrops.fetch_add(1, std::memory_order_relaxed);
+        g_acceptingFrames.store(false, std::memory_order_release);
+        g_stopRequested.store(true, std::memory_order_release);
+        Logf("exception escaped the Present hook; capture closed");
     }
     return g_originalPresent(device, source, target, window, dirty);
 }
 
 static HRESULT WINAPI HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
-    DWORD noThread = 0;
-    g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
-    // All D3D9 resources are released on the thread that owns the device.
-    ShutdownCaptureOnGameThread();
+    try {
+        DWORD noThread = 0;
+        g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
+        // All D3D9 resources are released on the thread that owns the device.
+        ShutdownCaptureOnGameThread();
+    } catch (...) {
+        g_convertDrops.fetch_add(1, std::memory_order_relaxed);
+        Logf("exception in the Reset hook");
+    }
     return g_originalReset(device, params);
 }
 static DWORD WINAPI InitializeD3DHook(void*) {
@@ -739,10 +1004,11 @@ static void AudioCaptureMain() {
     }
     if (client) { client->Stop(); client->Release(); }
     if (capture) capture->Release();
+    if (g_audioDoneEvent) SetEvent(g_audioDoneEvent);
     if (SUCCEEDED(comResult)) CoUninitialize();
 }
 
-static HRESULT CreateVideoTypes(IMFSinkWriter* writer, DWORD& streamIndex) {
+static HRESULT CreateVideoTypes(IMFSinkWriter* writer, DWORD& streamIndex, bool nv12) {
     ComPtr<IMFMediaType> outputType;
     HRESULT hr = MFCreateMediaType(&outputType);
     if (FAILED(hr)) return hr;
@@ -755,15 +1021,21 @@ static HRESULT CreateVideoTypes(IMFSinkWriter* writer, DWORD& streamIndex) {
     if (FAILED(hr = MFSetAttributeRatio(outputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1))) return hr;
     if (FAILED(hr = writer->AddStream(outputType.Get(), &streamIndex))) return hr;
 
+    // NV12 is what the hardware H.264 encoders actually accept: feeding it
+    // directly removes the per-frame RGB32 -> NV12 colour-converter pass and
+    // halves the bytes copied through the pipeline. RGB32 remains the fallback
+    // for MFTs that refuse NV12 (an old software encoder, for instance).
     ComPtr<IMFMediaType> inputType;
     if (FAILED(hr = MFCreateMediaType(&inputType))) return hr;
     if (FAILED(hr = inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video))) return hr;
-    if (FAILED(hr = inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32))) return hr;
+    if (FAILED(hr = inputType->SetGUID(MF_MT_SUBTYPE, nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32))) return hr;
     if (FAILED(hr = inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))) return hr;
     if (FAILED(hr = MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, g_cfg.width, g_cfg.height))) return hr;
     if (FAILED(hr = MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, g_cfg.fps, 1))) return hr;
     if (FAILED(hr = MFSetAttributeRatio(inputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1))) return hr;
-    if (FAILED(hr = inputType->SetUINT32(MF_MT_DEFAULT_STRIDE, g_cfg.width * 4))) return hr;
+    if (nv12 && FAILED(hr = inputType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709))) return hr;
+    if (FAILED(hr = inputType->SetUINT32(MF_MT_DEFAULT_STRIDE,
+        nv12 ? g_cfg.width : g_cfg.width * 4))) return hr;
     return writer->SetInputMediaType(streamIndex, inputType.Get(), nullptr);
 }
 static HRESULT CreateAudioTypes(IMFSinkWriter* writer, DWORD& streamIndex) {
@@ -793,24 +1065,84 @@ static HRESULT CreateAudioTypes(IMFSinkWriter* writer, DWORD& streamIndex) {
     inputType->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
     return writer->SetInputMediaType(streamIndex, inputType.Get(), nullptr);
 }
-static HRESULT MakeSample(const Packet& packet, IMFSample** sampleOut) {
+// Convert one tightly packed, top-down BGRA frame into NV12 (BT.709 limited
+// range), the layout hardware H.264 encoders accept natively.
+static void FillNV12(const BYTE* source, UINT width, UINT height, BYTE* destination) {
+    BYTE* luma = destination;
+    BYTE* chroma = destination + static_cast<size_t>(width) * height;
+    for (UINT y = 0; y < height; ++y) {
+        const BYTE* row = source + static_cast<size_t>(y) * width * 4u;
+        BYTE* out = luma + static_cast<size_t>(y) * width;
+        for (UINT x = 0; x < width; ++x) {
+            const BYTE* pixel = row + static_cast<size_t>(x) * 4u;
+            const int b = pixel[0];
+            const int g = pixel[1];
+            const int r = pixel[2];
+            int value = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+            out[x] = static_cast<BYTE>(value < 16 ? 16 : (value > 235 ? 235 : value));
+        }
+    }
+    for (UINT y = 0; y + 1 < height; y += 2) {
+        const BYTE* row0 = source + static_cast<size_t>(y) * width * 4u;
+        const BYTE* row1 = row0 + static_cast<size_t>(width) * 4u;
+        BYTE* out = chroma + static_cast<size_t>(y / 2) * width;
+        for (UINT x = 0; x + 1 < width; x += 2) {
+            const BYTE* a = row0 + static_cast<size_t>(x) * 4u;
+            const BYTE* b = a + 4u;
+            const BYTE* c = row1 + static_cast<size_t>(x) * 4u;
+            const BYTE* d = c + 4u;
+            const int blue = (a[0] + b[0] + c[0] + d[0]) >> 2;
+            const int green = (a[1] + b[1] + c[1] + d[1]) >> 2;
+            const int red = (a[2] + b[2] + c[2] + d[2]) >> 2;
+            const int u = ((-26 * red - 87 * green + 112 * blue + 128) >> 8) + 128;
+            const int v = ((112 * red - 102 * green - 10 * blue + 128) >> 8) + 128;
+            out[x] = static_cast<BYTE>(u < 16 ? 16 : (u > 240 ? 240 : u));
+            out[x + 1] = static_cast<BYTE>(v < 16 ? 16 : (v > 240 ? 240 : v));
+        }
+    }
+}
+
+static HRESULT MakeSample(const Packet& packet, LONGLONG duration, bool nv12, IMFSample** sampleOut) {
+    const bool video = packet.kind == PacketKind::Video;
+    const bool convert = video && nv12 && packet.bytes.size() >= static_cast<size_t>(g_cfg.width) * g_cfg.height * 4u;
+    const DWORD length = convert
+        ? static_cast<DWORD>(static_cast<size_t>(g_cfg.width) * g_cfg.height * 3u / 2u)
+        : static_cast<DWORD>(packet.bytes.size());
     ComPtr<IMFMediaBuffer> buffer;
-    HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(packet.bytes.size()), &buffer);
+    HRESULT hr = MFCreateMemoryBuffer(length, &buffer);
     if (FAILED(hr)) return hr;
     BYTE* destination = nullptr;
     DWORD maxLength = 0, currentLength = 0;
     if (FAILED(hr = buffer->Lock(&destination, &maxLength, &currentLength))) return hr;
-    memcpy(destination, packet.bytes.data(), packet.bytes.size());
+    if (convert)
+        FillNV12(packet.bytes.data(), g_cfg.width, g_cfg.height, destination);
+    else
+        memcpy(destination, packet.bytes.data(), packet.bytes.size());
     buffer->Unlock();
-    if (FAILED(hr = buffer->SetCurrentLength(static_cast<DWORD>(packet.bytes.size())))) return hr;
+    if (FAILED(hr = buffer->SetCurrentLength(length))) return hr;
     ComPtr<IMFSample> sample;
     if (FAILED(hr = MFCreateSample(&sample))) return hr;
     if (FAILED(hr = sample->AddBuffer(buffer.Get()))) return hr;
     if (FAILED(hr = sample->SetSampleTime(packet.time))) return hr;
-    if (FAILED(hr = sample->SetSampleDuration(packet.duration))) return hr;
+    if (duration <= 0) duration = 1;
+    if (FAILED(hr = sample->SetSampleDuration(duration))) return hr;
     *sampleOut = sample.Detach();
     return S_OK;
 }
+
+static HRESULT OpenSinkWriter(bool hardware, bool nv12, ComPtr<IMFSinkWriter>& sinkWriter,
+                              DWORD& videoStream, DWORD& audioStream) {
+    sinkWriter.Reset();
+    ComPtr<IMFAttributes> attributes;
+    HRESULT hr = MFCreateAttributes(&attributes, 1);
+    if (FAILED(hr)) return hr;
+    if (hardware) attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    if (FAILED(hr = MFCreateSinkWriterFromURL(g_outputPath.c_str(), nullptr, attributes.Get(), &sinkWriter))) return hr;
+    if (FAILED(hr = CreateVideoTypes(sinkWriter.Get(), videoStream, nv12))) return hr;
+    if (FAILED(hr = CreateAudioTypes(sinkWriter.Get(), audioStream))) return hr;
+    return sinkWriter->BeginWriting();
+}
+
 static void WriterMain() {
     // Keep encoding work from competing with the game's own threads.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -819,16 +1151,26 @@ static void WriterMain() {
     const bool mfStarted = SUCCEEDED(hr);
     ComPtr<IMFSinkWriter> sinkWriter;
     DWORD videoStream = 0, audioStream = 0;
-    bool ready = SUCCEEDED(hr);
-    if (ready) {
-        ComPtr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(&attributes, 1);
-        if (SUCCEEDED(hr)) attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        if (SUCCEEDED(hr)) hr = MFCreateSinkWriterFromURL(g_outputPath.c_str(), nullptr, attributes.Get(), &sinkWriter);
-        if (SUCCEEDED(hr)) hr = CreateVideoTypes(sinkWriter.Get(), videoStream);
-        if (SUCCEEDED(hr) && g_cfg.audio) hr = CreateAudioTypes(sinkWriter.Get(), audioStream);
-        if (SUCCEEDED(hr)) hr = sinkWriter->BeginWriting();
-        ready = SUCCEEDED(hr);
+    bool ready = false;
+    if (SUCCEEDED(hr)) {
+        // A driver that refuses hardware MFTs, or NV12, must not cost the user
+        // the whole recording: walk hardware+NV12, software+NV12, then RGB32.
+        const bool wantNv12 = g_useNV12.load(std::memory_order_relaxed);
+        HRESULT last = E_FAIL;
+        for (int attempt = 0; attempt < 3 && !ready; ++attempt) {
+            const bool hardware = attempt == 0;
+            const bool nv12 = wantNv12 && attempt < 2;
+            last = OpenSinkWriter(hardware, nv12, sinkWriter, videoStream, audioStream);
+            if (SUCCEEDED(last)) {
+                ready = true;
+                g_writerNV12.store(nv12, std::memory_order_relaxed);
+                Logf("writer: opened hardware=%d nv12=%d", hardware ? 1 : 0, nv12 ? 1 : 0);
+            } else {
+                Logf("writer: attempt %d failed hardware=%d nv12=%d hr 0x%08X", attempt,
+                    hardware ? 1 : 0, nv12 ? 1 : 0, static_cast<unsigned>(last));
+            }
+        }
+        hr = last;
     }
     g_writerInitOk = ready;
     if (!ready) SetError("Media Foundation could not initialize H.264/AAC MP4 encoding (HRESULT " + std::to_string(static_cast<unsigned long>(hr)) + ")");
@@ -836,6 +1178,42 @@ static void WriterMain() {
     if (ready && g_writerGoEvent) WaitForSingleObject(g_writerGoEvent, INFINITE);
 
     if (ready) {
+        const LONGLONG nominal = HNS_PER_SECOND / static_cast<LONGLONG>(g_cfg.fps > 0 ? g_cfg.fps : 30);
+        // One sample of look-ahead per stream. A video sample's duration is the
+        // real gap to the next frame, not the nominal 1/fps: with dropped frames
+        // the old fixed duration made the video track's clock run slow against
+        // audio and wall time, and after a few minutes finalize had a timeline
+        // it could not close.
+        struct StreamState {
+            bool hasPending = false;
+            Packet pending{};
+            LONGLONG lastWritten = -1;
+        };
+        StreamState videoState, audioState;
+        LONGLONG newestVideoPts = -1;
+        const LONGLONG maxGap = 2 * HNS_PER_SECOND;     // a 2 s freeze frame is the cap
+        const LONGLONG audioLead = HNS_PER_SECOND / 4;  // 250 ms of audio ahead of video is enough
+        bool fatal = false;
+
+        auto writeOne = [&](Packet& packet, LONGLONG duration) -> bool {
+            const bool video = packet.kind == PacketKind::Video;
+            ComPtr<IMFSample> sample;
+            HRESULT sampleHr = MakeSample(packet, duration, g_writerNV12.load(std::memory_order_relaxed), &sample);
+            if (video) RecycleFrameBuffer(std::move(packet.bytes)); // the sample holds its own copy
+            if (FAILED(sampleHr)) {
+                SetError("Media Foundation could not build a sample (HRESULT " + std::to_string(static_cast<unsigned long>(sampleHr)) + ")");
+                return false;
+            }
+            const DWORD stream = video ? videoStream : audioStream;
+            const HRESULT writeHr = sinkWriter->WriteSample(stream, sample.Get());
+            if (FAILED(writeHr)) {
+                SetError("Media Foundation failed while writing a sample (HRESULT " + std::to_string(static_cast<unsigned long>(writeHr)) + ")");
+                return false;
+            }
+            if (video) ++g_writtenFrames;
+            return true;
+        };
+
         for (;;) {
             Packet packet{};
             bool havePacket = false;
@@ -859,39 +1237,91 @@ static void WriterMain() {
                 } else if (!g_videoQueue.empty()) {
                     packet = std::move(g_videoQueue.front()); g_videoQueue.pop_front(); --g_videoQueued;
                 }
-                havePacket = packet.kind == PacketKind::Video
-                    ? (!packet.bytes.empty() && packet.duration > 0)
-                    : (!packet.bytes.empty() && packet.duration > 0);
+                havePacket = !packet.bytes.empty() && packet.duration > 0;
+                g_writerQueueDepth.store(static_cast<UINT>(g_videoQueue.size()), std::memory_order_relaxed);
             }
             g_queueCv.notify_all();
-
             if (!havePacket) continue;
+            if (g_writerFailed.load(std::memory_order_acquire)) break;
 
-            ComPtr<IMFSample> sample;
-            hr = MakeSample(packet, &sample);
-            if (packet.kind == PacketKind::Video)
-                RecycleFrameBuffer(std::move(packet.bytes)); // the MF sample holds its own copy
-            if (SUCCEEDED(hr)) {
-                const DWORD stream = packet.kind == PacketKind::Video ? videoStream : audioStream;
-                hr = sinkWriter->WriteSample(stream, sample.Get());
+            const bool isVideo = packet.kind == PacketKind::Video;
+            StreamState& state = isVideo ? videoState : audioState;
+
+            const LONGLONG now = QpcHns();
+            if (now > packet.time) g_writerLagHns.store(now - packet.time, std::memory_order_relaxed);
+
+            // Monotonic guard: a sample whose timestamp went backwards is refused,
+            // because Media Foundation rejects or mishandles a non-monotonic stream.
+            if (packet.time <= state.lastWritten) {
+                g_outOfOrderDrops.fetch_add(1, std::memory_order_relaxed);
+                if (isVideo) ++g_droppedFrames; else g_audioDropped.fetch_add(1, std::memory_order_relaxed);
+                continue;
             }
-            if (FAILED(hr)) {
-                SetError("Media Foundation failed while writing a sample (HRESULT " + std::to_string(static_cast<unsigned long>(hr)) + ")");
-                g_writerFailed = true;
-                g_recording = false;
-                g_audioStop = true;
-                g_queueCv.notify_all();
-                break;
+            // Do not let audio run minutes ahead of video: that backlog is what the
+            // sink writer would otherwise have to resolve at finalize.
+            if (!isVideo && newestVideoPts >= 0 && packet.time > newestVideoPts + audioLead) {
+                g_audioAheadDrops.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            if (!state.hasPending) {
+                state.pending = std::move(packet);
+                state.hasPending = true;
+                continue;
+            }
+
+            LONGLONG duration = state.pending.duration;
+            if (isVideo) {
+                duration = packet.time - state.pending.time;
+                if (duration <= 0) duration = 1;
+                if (duration > maxGap) duration = maxGap;
+            }
+            if (!writeOne(state.pending, duration)) { fatal = true; break; }
+            state.lastWritten = state.pending.time;
+            if (isVideo) newestVideoPts = state.pending.time;
+            state.pending = std::move(packet);
+        }
+
+        if (!fatal) {
+            // Flush the one held sample per stream with a nominal duration.
+            if (videoState.hasPending) {
+                writeOne(videoState.pending, nominal);
+                videoState.hasPending = false;
+            }
+            if (audioState.hasPending) {
+                writeOne(audioState.pending, audioState.pending.duration);
+                audioState.hasPending = false;
             }
         }
-        HRESULT finishResult = sinkWriter->Finalize();
-        if (FAILED(finishResult)) SetError("MP4 finalization failed (HRESULT " + std::to_string(static_cast<unsigned long>(finishResult)) + ")");
+
+        // Finalize even after a failed write: it is the only path that writes the
+        // MP4 index and releases the file, so a crashed session still leaves a
+        // playable clip up to the last good sample.
+        Logf("writer: drained, finalize (written %u dropped %u audio_ahead %u order %u)",
+            g_writtenFrames.load(), g_droppedFrames.load(), g_audioAheadDrops.load(), g_outOfOrderDrops.load());
+        const HRESULT finishResult = sinkWriter->Finalize();
+        if (FAILED(finishResult)) {
+            SetError("MP4 finalization failed (HRESULT " + std::to_string(static_cast<unsigned long>(finishResult)) + ")");
+        } else {
+            Logf("writer: finalize ok");
+        }
+
+        if (fatal) {
+            g_writerFailed = true;
+            g_recording = false;
+            g_audioStop = true;
+            g_queueCv.notify_all();
+        }
     }
     sinkWriter.Reset();
+    if (g_writerDoneEvent) SetEvent(g_writerDoneEvent);
     if (mfStarted) MFShutdown();
     if (SUCCEEDED(comResult)) CoUninitialize();
 }
+
 static void CloseSyncEvents() {
+    if (g_audioDoneEvent) { CloseHandle(g_audioDoneEvent); g_audioDoneEvent = nullptr; }
+    if (g_writerDoneEvent) { CloseHandle(g_writerDoneEvent); g_writerDoneEvent = nullptr; }
     if (g_audioReadyEvent) { CloseHandle(g_audioReadyEvent); g_audioReadyEvent = nullptr; }
     if (g_audioGoEvent) { CloseHandle(g_audioGoEvent); g_audioGoEvent = nullptr; }
     if (g_writerReadyEvent) { CloseHandle(g_writerReadyEvent); g_writerReadyEvent = nullptr; }
@@ -919,6 +1349,10 @@ static bool StartRecorder(const Config& requested) {
         SetError("Recorder is already running or finalizing");
         return false;
     }
+    if (g_finalizeAbandoned.load(std::memory_order_acquire)) {
+        SetError("The previous MP4 writer never finished. Restart the game before recording again.");
+        return false;
+    }
     if (g_finalizerThread.joinable())
         g_finalizerThread.join();
     if (g_tsdcActive.load() || g_stopRequested.load()) {
@@ -935,6 +1369,16 @@ static bool StartRecorder(const Config& requested) {
     g_cfg.height = std::max<UINT>(240, std::min<UINT>(1080, g_cfg.height)) & ~1U;
     g_cfg.fps = std::max<UINT>(10, std::min<UINT>(60, g_cfg.fps));
     g_cfg.bitrate = std::max<UINT>(300, std::min<UINT>(20000, g_cfg.bitrate));
+    // Capturing above the game's own backbuffer buys nothing and costs a GPU
+    // upscale every frame: clamp to the size the swap chain actually presents.
+    const UINT backWidth = g_backBufferWidth.load(std::memory_order_relaxed);
+    const UINT backHeight = g_backBufferHeight.load(std::memory_order_relaxed);
+    if (backWidth >= 320 && backHeight >= 240 &&
+        (g_cfg.width > backWidth || g_cfg.height > backHeight)) {
+        Logf("clamping %ux%u capture to backbuffer %ux%u", g_cfg.width, g_cfg.height, backWidth, backHeight);
+        g_cfg.width = backWidth & ~1U;
+        g_cfg.height = backHeight & ~1U;
+    }
     SeedFramePool();
     g_legacyNotReady.store(0);
     g_legacyRingFull.store(0);
@@ -947,6 +1391,15 @@ static bool StartRecorder(const Config& requested) {
     g_tsdcDroppedFinal = 0;
     g_tsdcLastMaxPresentUs = 0;
     g_tsdcLastReadbackAvgUs = 0;
+    g_audioAheadDrops.store(0, std::memory_order_relaxed);
+    g_outOfOrderDrops.store(0, std::memory_order_relaxed);
+    g_convertDrops.store(0, std::memory_order_relaxed);
+    g_writerQueueDepth.store(0, std::memory_order_relaxed);
+    g_writerLagHns.store(0, std::memory_order_relaxed);
+    g_deviceLost.store(false, std::memory_order_relaxed);
+    g_writerNV12.store(false, std::memory_order_relaxed);
+    g_stretchErrorLogged.store(false, std::memory_order_relaxed);
+    g_captureFormatLogged = false;
     g_stopRequested = false;
     g_acceptingFrames.store(false, std::memory_order_release);
     g_finalizing.store(false, std::memory_order_release);
@@ -977,7 +1430,13 @@ static bool StartRecorder(const Config& requested) {
 
     g_writerReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_writerGoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_writerReadyEvent || !g_writerGoEvent) { SetError("Could not create encoder synchronization events"); FailedStartCleanup(); return false; }
+    g_audioDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_writerDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_writerReadyEvent || !g_writerGoEvent || !g_audioDoneEvent || !g_writerDoneEvent) {
+        SetError("Could not create encoder synchronization events");
+        FailedStartCleanup();
+        return false;
+    }
     if (g_cfg.audio) {
         g_audioReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_audioGoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -998,6 +1457,11 @@ static bool StartRecorder(const Config& requested) {
     LARGE_INTEGER qpf{}; QueryPerformanceFrequency(&qpf); g_qpcFrequency = qpf;
     g_startQpcHns = QpcHns();
     g_pauseAccumHns = 0;
+    g_lastLogHns = g_startQpcHns;
+    Logf("=== session start %ux%u @ %u fps, %u kbps, audio=%d, capture=%s, input=%s",
+        g_cfg.width, g_cfg.height, g_cfg.fps, g_cfg.bitrate, g_cfg.audio ? 1 : 0,
+        g_useTSDC.load() ? "TSDC" : "ring", g_writerNV12.load() ? "NV12" : "RGB32");
+    LogMemory("session");
     g_recording.store(true, std::memory_order_release);
     g_acceptingFrames.store(true, std::memory_order_release);
     if (g_writerGoEvent) SetEvent(g_writerGoEvent);
@@ -1020,6 +1484,10 @@ static void StopRecorder() {
     g_acceptingFrames.store(false, std::memory_order_release);
     g_stopRequested.store(true, std::memory_order_release);
     g_queueCv.notify_all();
+
+    Logf("stop requested from %s thread (written %u dropped %u)",
+        onDeviceThread ? "the device" : "a non-device",
+        g_writtenFrames.load(), g_droppedFrames.load());
 
     if (onDeviceThread)
         CloseCaptureOnGameThread();
@@ -1060,6 +1528,34 @@ extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetDropped() {
     }
     return total;
 }
+extern "C" __declspec(dllexport) void __cdecl Recorder_SetUseNV12(int enable) {
+    if (!g_recording.load()) g_useNV12.store(enable != 0);
+}
+extern "C" __declspec(dllexport) void __cdecl Recorder_GetSessionReport(char* output, int length) {
+    if (!output || length <= 0) return;
+    if (!g_logPath.empty()) {
+        char narrow[MAX_PATH * 4]{};
+        const int written = WideCharToMultiByte(CP_UTF8, 0, g_logPath.c_str(), -1, narrow,
+            static_cast<int>(sizeof(narrow)), nullptr, nullptr);
+        if (written <= 0) narrow[0] = '\0';
+        std::string line;
+        line += "writer=";
+        line += g_writerNV12.load() ? "NV12" : "RGB32";
+        line += g_useTSDC.load() ? " TSDC" : " ring";
+        char numbers[256];
+        std::snprintf(numbers, sizeof(numbers),
+            " written=%u dropped=%u audio_drop=%u ahead=%u order=%u conv=%u lag_ms=%lld",
+            g_writtenFrames.load(), g_droppedFrames.load(), g_audioDropped.load(),
+            g_audioAheadDrops.load(), g_outOfOrderDrops.load(), g_convertDrops.load(),
+            static_cast<long long>(g_writerLagHns.load() / 10000));
+        line += numbers;
+        line += " log=";
+        line += narrow;
+        strncpy_s(output, static_cast<size_t>(length), line.c_str(), _TRUNCATE);
+        return;
+    }
+    strncpy_s(output, static_cast<size_t>(length), "no session log", _TRUNCATE);
+}
 extern "C" __declspec(dllexport) void __cdecl Recorder_SetUseTSDC(int enable) {
     // Takes effect at the next Recorder_Start (never switches mid-recording).
     if (!g_recording.load()) g_useTSDC.store(enable != 0);
@@ -1099,6 +1595,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_module = instance;
         g_gameDirectory = ModuleDirectory();
+        // Set only; the file is opened lazily on the first log line because file
+        // I/O under the loader lock is a bad idea.
+        g_logPath = g_gameDirectory + L"Recordings\\vanta.log";
         DisableThreadLibraryCalls(instance);
         HANDLE thread = CreateThread(nullptr, 0, InitializeD3DHook, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);

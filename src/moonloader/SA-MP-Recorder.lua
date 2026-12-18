@@ -20,6 +20,8 @@ unsigned int __cdecl Recorder_GetDropped(void);
 unsigned int __cdecl Recorder_GetWritten(void);
 int __cdecl Recorder_IsTSDC(void);
 void __cdecl Recorder_SetUseTSDC(int enable);
+void __cdecl Recorder_SetUseNV12(int enable);
+void __cdecl Recorder_GetSessionReport(char* output, int length);
 unsigned int __cdecl Recorder_GetTSDCMaxPresentUs(void);
 unsigned int __cdecl Recorder_GetTSDCReadbackAvgUs(void);
 long long __cdecl Recorder_GetElapsedMs(void);
@@ -767,9 +769,19 @@ hyWpUsTQ6s8xMxXAEGvASU5J+38BiHolS3/ICxQAAAAASUVORK5CYII=
 --  Config / persistent values
 -- ----------------------------------------------------------------------------
 local defaults = {
-    video = { resolution = 2, fps = 3, bitrate = 5000, audio = true, tsdc = false }
+    video = { resolution = 1, fps = 3, bitrate = 4000, audio = true, tsdc = false, nv12 = true, rev = 2 }
 }
 local config = inicfg.load(defaults, 'SA-MP-Recorder') or defaults
+-- v1.1: 720p at 5 Mbps inside a 32-bit game process is the single biggest source
+-- of frame loss and memory pressure while recording. Existing installs are moved
+-- to 480p / 4 Mbps once; pick 720p again in the panel if you really want it.
+if (config.video.rev or 1) < 2 then
+    config.video.resolution = 1
+    config.video.bitrate = 4000
+    config.video.rev = 2
+    if config.video.nv12 == nil then config.video.nv12 = true end
+    pcall(inicfg.save, config, 'SA-MP-Recorder')
+end
 
 local BR_MIN, BR_MAX, BR_STEP = 300, 12000, 100
 
@@ -1044,6 +1056,7 @@ local function saveConfig()
     config.video.bitrate = bitrate[0]
     config.video.audio = audioEnabled[0]
     config.video.tsdc = useTsdc[0]
+    if config.video.nv12 == nil then config.video.nv12 = true end
     inicfg.save(config, 'SA-MP-Recorder')
 end
 
@@ -1067,12 +1080,25 @@ local function formatTime(milliseconds)
         math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
 end
 
+local function reportSessionResult()
+    if not recorder then return end
+    local buffer = ffi.new('char[512]')
+    recorder.Recorder_GetLastError(buffer, 512)
+    local value = ffi.string(buffer)
+    if value ~= '' then
+        chat(value)
+    else
+        chat('Recording saved to the Recordings folder.')
+    end
+end
+
 local function startRecording()
     saveConfig()
     if not recorder then loadCore() end
     local ready = recorder and recorder.Recorder_IsReady() ~= 0
     if recorder and ready then
         recorder.Recorder_SetUseTSDC(useTsdc[0] and 1 or 0)
+        recorder.Recorder_SetUseNV12(config.video.nv12 ~= false and 1 or 0)
         local result = recorder.Recorder_Start(
             widths[resolution[0] + 1], heights[resolution[0] + 1],
             fpsValues[fpsIndex[0] + 1], bitrate[0], audioEnabled[0] and 1 or 0
@@ -1605,7 +1631,7 @@ local function drawFooter(ready)
     else
         imgui.TextDisabled('Videos are saved to GTA San Andreas\\Recordings')
     end
-    imgui.TextDisabled('A project by Arya  |  VANTA 1.0')
+    imgui.TextDisabled('A project by Arya  |  VANTA 1.1')
     imgui.TextDisabled('Type /record to hide')
     popFont(pf)
     imgui.PopTextWrapPos() G.wrap = G.wrap - 1
@@ -1715,5 +1741,9 @@ function main()
     while true do
         wait(1000)
         if not recorder then loadCore() end
+        -- Tell the player how the save ended, whether or not the panel is open.
+        local finalizing = recorder ~= nil and recorder.Recorder_IsFinalizing() ~= 0
+        if S.wasFinalizing and not finalizing then reportSessionResult() end
+        S.wasFinalizing = finalizing
     end
 end

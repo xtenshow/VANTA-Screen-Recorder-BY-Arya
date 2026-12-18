@@ -77,26 +77,21 @@ Recordings are saved in the game's `Recordings` folder. The downloadable package
 
 | Setting | Available options |
 |---|---|
-| Resolution | 640×360, 854×480, 1280×720, 1920×1080 |
+| Resolution | 640×360, 854×480 (default), 1280×720, 1920×1080 |
 | Frame rate | 15, 20, 24, 30, or 60 FPS |
-| Video bitrate | 300–12,000 Kbps |
+| Video bitrate | 300–12,000 Kbps (default 4000) |
 | System audio | Optional WASAPI loopback capture |
 | Capture mode | Standard ring buffer (recommended) or experimental TSDC (off by default) |
 | Preferences | Saved through the Lua interface's INI configuration |
 
-## Stop / finalization update
+## Timeline, stop and finalization
 
-The current source separates the capture boundary from writer shutdown:
+v1.1 changes the two things that made long recordings fail:
 
-- New Present-frame capture is closed before the writer is stopped.
-- D3D9 and TSDC drain/release remain on the device-owning game thread.
-- Accepted TSDC drain callbacks can still submit their final frames while capture is closing.
-- The audio producer is stopped and joined before the writer is told that no more samples can arrive.
-- The writer drains both queues before Media Foundation finalization.
-- CPU-side joins and finalization run on a dedicated finalizer thread.
-- `Recorder_IsFinalizing()` and the Lua `SAVING MP4...` state expose the saving phase.
+- **One timeline for both streams.** Video samples carry the real gap to the next frame as their duration instead of a fixed `1/fps`, and both streams are forced monotonic. Dropped frames stretch the previous frame rather than shortening the video track, so a clip's video clock no longer drifts away from its audio and from real time.
+- **A bounded save.** Capture closes first, D3D9/TSDC drain and release stay on the device-owning thread, then a finalizer thread stops the audio producer and lets the writer drain and finalize — with a 6 s audio timeout and a 20 s writer timeout. If the writer is wedged, the file is released, the error is reported in chat, and the game keeps running instead of hanging on `SAVING MP4...`.
 
-This is an **implemented source-level change, not proof that the reported long-recording crash is fixed**. A successful CI build verifies compilation and packaging only; it does not replace recording and MP4 playback tests inside SA-MP. See [Known issues](docs/KNOWN_ISSUES.md).
+`Recorder_IsFinalizing()` and the Lua `SAVING MP4...` state expose the saving phase, and `Recordings\vanta.log` records each step. This is still an **implemented source-level change, not proof that the reported long-recording crash is fixed** — see [Known issues](docs/KNOWN_ISSUES.md) for the test matrix.
 
 ## Build from source
 
