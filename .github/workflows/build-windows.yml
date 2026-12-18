@@ -28,16 +28,38 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Apply stop-drain source patch and sync main
+      - name: Apply VANTA v1.1 source update and sync main
         id: sync-source
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
+          # Reconstruct the one-time patch from small text blobs committed beside this workflow.
+          $payloadDir = '.github/source-payloads'
+          $payloadParts = @(Get-ChildItem -Path $payloadDir -Filter 'vanta-v1.1.patch.part-*' -File | Sort-Object Name)
+          if ($payloadParts.Count -ne 8) { throw "Expected 8 v1.1 source patch chunks; found $($payloadParts.Count)." }
+          $encoded = ($payloadParts | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName).Trim() }) -join ''
+          $compressed = [Convert]::FromBase64String($encoded)
+          $inputStream = [System.IO.MemoryStream]::new($compressed)
+          $gzipStream = [System.IO.Compression.GzipStream]::new($inputStream, [System.IO.Compression.CompressionMode]::Decompress)
+          $reader = [System.IO.StreamReader]::new($gzipStream, [System.Text.Encoding]::UTF8)
+          $patchText = $reader.ReadToEnd()
+          $reader.Dispose()
+          $gzipStream.Dispose()
+          $inputStream.Dispose()
+          $patchFile = Join-Path $env:RUNNER_TEMP 'vanta-v1.1.patch'
+          [System.IO.File]::WriteAllText($patchFile, $patchText, [System.Text.UTF8Encoding]::new($false))
+          git apply --check --whitespace=nowarn $patchFile
+          if ($LASTEXITCODE -ne 0) { throw 'The v1.1 source patch does not apply cleanly.' }
+          git apply --whitespace=nowarn $patchFile
+          if ($LASTEXITCODE -ne 0) { throw 'Could not apply the v1.1 source patch.' }
+          foreach ($part in $payloadParts) { Remove-Item -Force $part.FullName }
+
+          # Keep the existing forward-declaration guard for older source layouts.
           $sourcePath = 'src/asi/recorder.cpp'
           $source = [System.IO.File]::ReadAllText($sourcePath)
           $prototype = 'static void CloseSyncEvents();'
           $marker = 'static void FinalizeRecorderCpuSide() {'
-
           if (-not $source.Contains($prototype)) {
             if (-not $source.Contains($marker)) { throw "Could not locate finalizer definition in $sourcePath" }
             $source = $source.Replace($marker, "$prototype`r`n`r`n$marker")
@@ -49,15 +71,15 @@ jobs:
             if (-not $source.Contains($required)) { throw "Patched recorder.cpp is missing expected marker: $required" }
           }
 
-          # Remove the one-time transfer payload; the actual source is now stored directly in src/asi.
-          $payloadPath = '.github/source-payloads/recorder.cpp.gz.b64'
-          if (Test-Path $payloadPath) { Remove-Item -Force $payloadPath }
+          # Remove the legacy one-time transfer payload if it is still present.
+          $legacyPayload = '.github/source-payloads/recorder.cpp.gz.b64'
+          if (Test-Path $legacyPayload) { Remove-Item -Force $legacyPayload }
 
           git diff --check
-          git add -A -- $sourcePath $payloadPath
+          git add -A
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'fix: complete stop-drain recorder lifecycle patch [skip ci]'
+          git commit -m 'feat: VANTA v1.1 recorder timeline and capture pipeline [skip ci]'
           git push origin HEAD:main
           $releaseSha = (git rev-parse HEAD).Trim()
           "release_sha=$releaseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -159,8 +181,8 @@ jobs:
       - name: Publish GitHub preview release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0-preview.${{ github.run_number }}
-          name: VANTA v1.0.0 Preview ${{ github.run_number }}
+          tag_name: v1.1.0-preview.${{ github.run_number }}
+          name: VANTA v1.1.0 Preview ${{ github.run_number }}
           target_commitish: ${{ steps.sync-source.outputs.release_sha }}
           prerelease: true
           draft: false
